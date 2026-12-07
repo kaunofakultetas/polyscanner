@@ -1,0 +1,5 @@
+# The build context is the Dockerfile alone: the image copies
+# nothing from research/, and the studies' caches (DuckDB
+# spill included) run to tens of GB
+*
+!Dockerfile
