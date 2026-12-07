@@ -1,0 +1,320 @@
+/* -----------------------------------------------------------
+   [*] Global styles — Tailwind setup, design tokens, fonts
+
+   Everything app-wide that belongs to no single component:
+   the look of the whole GUI is decided here and in
+   src/theme.js (the MUI side of the same tokens).
+
+   The design in one paragraph: the VU burgundy is the
+   institution's spine (the navigation, primary actions,
+   links, outcome 1), the work surface around it stays
+   quiet — a light mist canvas, white panels drawn with a
+   hairline instead of a shadow — and key numbers are set as
+   type (Archivo at an expanded width, tabular figures)
+   rather than boxed into icon cards. The house pink is the
+   one accent: the active row, the focus ring, a live pulse.
+
+   Sections (in file order):
+     - Tailwind setup — layer order + v4 import (no
+       tailwind.config file; the mui layer sits above
+       Tailwind's preflight so MUI component styles win)
+     - Theme bridge   — the MUI palette (src/theme.js,
+       cssVariables: true) exposed as semantic Tailwind
+       utilities
+     - Neutrals       — Tailwind's gray scale replaced by the
+       app's warm, faintly rose neutrals, plus the surface
+       tokens
+     - Status and PnL tokens — the fixed good / warning /
+       critical scale and the signed-value text colors
+     - Fonts          — Archivo and IBM Plex Mono,
+       self-hosted in /public/fonts
+     - Base           — body, focus ring, selection, reduced
+       motion
+     - Utilities      — figure (a key number set as type),
+       hairline scrollbars
+----------------------------------------------------------- */
+
+@layer theme, base, mui, components, utilities;
+@import "tailwindcss";
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Theme bridge
+   -----------------------------------------------------------
+
+   MUI owns the palette and emits every value as a --mui-*
+   CSS variable; @theme inline exposes those as semantic
+   Tailwind utilities, so both styling systems share one
+   source of truth:
+
+     text-primary / bg-primary / border-primary   the burgundy
+     bg-primary-dark                              its pressed shade
+     border-edge                                  dividers and borders
+     bg-page                                      the mist canvas
+
+   Prefer these tokens over raw arbitrary values
+   (bg-[#7B003F], bg-(--mui-palette-primary-main), ...).
+
+   Used by:
+     - Sidebar, Navbar, AdminPageLayout and the page panels
+----------------------------------------------------------- */
+
+@theme inline {
+  --color-primary: var(--mui-palette-primary-main);
+  --color-primary-dark: var(--mui-palette-primary-dark);
+  --color-edge: var(--mui-palette-divider);
+  --color-page: var(--mui-palette-background-default);
+}
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Neutrals and surfaces
+   -----------------------------------------------------------
+
+   Tailwind's cool gray scale is replaced wholesale: every
+   text-gray-* / bg-gray-* / border-gray-* in the app picks
+   up these warm, faintly rose steps, so the greys sit with
+   the burgundy instead of against it. Measured on white:
+   500 is 5.2:1 and 600 is 7.3:1 (both clear 4.5:1 on the
+   canvas too), 400 is 2.7:1 — placeholders and decoration
+   only, never text that must be read.
+
+     canvas        the page plane behind the panels
+     rule          a panel's hairline, table row dividers
+     rule-strong   input borders, the baseline under a figure
+     accent        the house pink (active row, focus, pulse)
+     brand-soft    the burgundy at its lightest (selected
+                   rows, hover washes, the odds strip track)
+
+   Used by:
+     - every component (the gray utilities), AdminPageLayout
+       and Panel (canvas, rule), Sidebar (accent), OddsBar
+       (brand-soft)
+----------------------------------------------------------- */
+
+@theme {
+  --color-gray-50: #F8F6F7;
+  --color-gray-100: #F1EEF0;
+  --color-gray-200: #E6E1E4;
+  --color-gray-300: #D6CFD3;
+  --color-gray-400: #A39AA0;
+  --color-gray-500: #736A70;
+  --color-gray-600: #5C5459;
+  --color-gray-700: #453E43;
+  --color-gray-800: #2E282C;
+  --color-gray-900: #201B1E;
+  --color-gray-950: #140F12;
+
+  --color-canvas: #F4F2F3;
+  --color-rule: #E6E1E4;
+  --color-rule-strong: #D6CFD3;
+  --color-accent: #E64164;
+  --color-brand-soft: #F3E6EC;
+}
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Status and PnL tokens
+   -----------------------------------------------------------
+
+   The status scale is fixed and reserved — it only ever
+   means state, never "series 4" of a chart, and always
+   ships with an icon + label (StatusChip), never color
+   alone. Every *-ink shade clears 4.5:1 on white for text;
+   the plain shades are for dots, bars and icons.
+
+     good / good-ink       healthy, done, positive PnL
+     warn / warn-ink       lagging, pending attention
+     bad / bad-ink         failed, stopped, negative PnL
+     info / info-ink       queued, running, neutral facts
+
+   Used by:
+     - StatusChip, SignedValue, StatTile, Meter and the
+       system page panels
+----------------------------------------------------------- */
+
+@theme {
+  --color-good: #0ca30c;
+  --color-good-ink: #006300;
+  --color-good-soft: #e7f4e7;
+  --color-warn: #fab219;
+  --color-warn-ink: #7a4f00;
+  --color-warn-soft: #fdf3dc;
+  --color-bad: #d03b3b;
+  --color-bad-ink: #a32020;
+  --color-bad-soft: #fbeaea;
+  --color-info: #2a78d6;
+  --color-info-ink: #1c5cab;
+  --color-info-soft: #e9f1fb;
+}
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Fonts — Archivo and IBM Plex Mono
+   -----------------------------------------------------------
+
+   Archivo is the one family of the interface: a grotesque
+   with a width axis (62–125 %) as well as weights, so a
+   dense table can run semi-condensed and a key figure
+   expanded without a second family. Two variable faces split
+   by unicode-range: latin for most text, latin-ext for the
+   extended Latin letters (U+0100-02BA) that names in market
+   questions use — Lithuanian, Polish, Turkish.
+
+   IBM Plex Mono carries the identifiers only: addresses,
+   condition ids, transaction hashes and job names, where
+   characters must line up and 0 / O must not be confused.
+
+   Both are OFL-1.1, the licence texts beside the files.
+   font-display: swap shows fallback text until the woff2
+   arrives — anything measuring rendered text (the Sidebar's
+   ghost measurer) must re-measure after the swap.
+----------------------------------------------------------- */
+
+@font-face {
+  font-family: 'Archivo';
+  font-style: normal;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+  src: url('/fonts/archivo-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Archivo';
+  font-style: normal;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+  src: url('/fonts/archivo-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/ibm-plex-mono-latin-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/fonts/ibm-plex-mono-latin-500.woff2') format('woff2');
+}
+
+@theme {
+  --font-sans: 'Archivo', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+}
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Base
+   -----------------------------------------------------------
+
+   The body reset applies the family, the ink color and the
+   canvas app-wide; MUI gets the same family through
+   theme.typography (src/theme.js). Keyboard focus is one
+   visible ring everywhere (MUI components draw their own
+   focus state on top of it), and a reader who asked the
+   system for less motion gets none: transitions and the
+   pulse animations collapse to an instant.
+----------------------------------------------------------- */
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  color: var(--color-gray-900);
+  background: var(--color-canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+a:focus-visible,
+button:focus-visible,
+[role="button"]:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: rgb(123 0 63 / 0.16);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+
+
+
+
+
+
+/* -----------------------------------------------------------
+   Utilities — figure and thin scrollbars
+   -----------------------------------------------------------
+
+   figure — a key number set as type: Archivo widened to
+   112 %, semibold, tabular lining figures and a slightly
+   tightened tracking, so a column of figures reads like an
+   instrument's readout. Size and color come from the
+   caller's text utilities.
+
+   scrollbar-thin — the hairline scrollbar of the navigation
+   spine and the wide tables, so a scroll area does not draw
+   a grey slab across the layout.
+
+   Used by:
+     - StatTile, MarketHeader, WalletProfile and the other
+       places a number is the headline (figure)
+     - Sidebar, DataTable (scrollbar-thin)
+----------------------------------------------------------- */
+
+@utility figure {
+  font-stretch: 112%;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -0.02em;
+}
+
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(0 0 0 / 0.18) transparent;
+}

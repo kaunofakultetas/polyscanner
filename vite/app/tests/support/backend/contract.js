@@ -1,0 +1,349 @@
+// -----------------------------------------------------------
+//  [*] Test support — the backend contract matrix
+//
+//  What a page must survive from its backend. For one endpoint
+//  the page consumes, describeEndpointContract() generates a
+//  test per response VARIANT — every way the answer can be
+//  broken, wrong, late or missing:
+//
+//    failures (the API's error answers — 500, 400, 404, 503 —
+//    a proxy's HTML page, a 500 with no body, a dropped
+//    connection) — each must reach the screen the way THIS
+//    page presents a failure (the `failed` callback: the red
+//    QueryError alert with its summary and the
+//    backend's sentence under it, an inline note, a dash …),
+//    its own chrome still standing, nothing crashing
+//
+//    a lost session (401) — the page must restart at /login,
+//    remembering where the user was, the way every GET and
+//    POST of the app reacts (redirectToLogin)
+//
+//    modified bodies (an empty body, null, a string, a number,
+//    the wrong container, every field missing, every leaf
+//    null, types swapped, extra fields, a huge list, hostile
+//    unicode/markup in every string) — the page must not
+//    crash: no render error, its chrome still there, and
+//    markup in a string rendered as text, never as elements
+//
+//    timing (a hang, a slow answer) — the loading state must
+//    hold, then the data must land
+//
+//  A page test calls it once per endpoint, with the render and
+//  the assertions that page understands; the variants a page
+//  cannot meet are pinned with `pins` (it.fails, with a short
+//  bug description) so the suite stays green while the defect
+//  is on record.
+//
+//  Used by:
+//    - page and panel tests (tests/pages/*), the route sweep
+// -----------------------------------------------------------
+
+import { describe, it, expect } from 'vitest';
+import { screen, waitFor, act } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { server, url, api, apiError } from './server';
+import { installLocationDouble } from '../location';
+
+
+// What the hostile-string variant puts in every string field
+export const HOSTILE_STRING = '💾 Ąžuolas <script>alert(1)</script> <img src=x onerror=alert(2)> {placeholder} \u0000';
+
+// The summaries QueryError leads with, per failure
+// (src/utils/api.js errorText) — the variants' `says`
+export const SAYS = {
+  server: 'Server error',
+  badRequest: 'Bad request',
+  notFound: 'Not found',
+  timeout: 'The query took too long',
+  unreachable: 'The server is unreachable right now',
+  network: 'Could not reach the server. Check your connection and try again.',
+};
+
+
+
+
+
+
+
+// -----------------------------------------------------------
+// Body mutators
+// -----------------------------------------------------------
+//
+// Pure transforms of a fixture body into a "modified" one.
+// They walk arrays and plain objects; leaves are replaced
+// according to the variant.
+//
+// Used by:
+//   - VARIANTS (below), tests that build their own variants
+// -----------------------------------------------------------
+
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+const mapLeaves = (value, fn) => {
+  if (Array.isArray(value)) return value.map((v) => mapLeaves(v, fn));
+  if (isPlainObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mapLeaves(v, fn)]));
+  return fn(value);
+};
+
+export const nullLeaves = (body) => mapLeaves(body, () => null);
+
+export const swapTypes = (body) => mapLeaves(body, (v) => {
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'string') return v === '' ? 0 : 12345;
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  return v;
+});
+
+export const hostileStrings = (body) => mapLeaves(body, (v) => (typeof v === 'string' ? HOSTILE_STRING : v));
+
+export const withExtraFields = (body) => {
+  const add = (o) => (isPlainObject(o) ? { ...o, extra_field: { deep: [1, 2, { x: null }] }, another: 'unexpected' } : o);
+  if (Array.isArray(body)) return body.map(add);
+  return add(body);
+};
+
+export const missingFields = (body) => (Array.isArray(body) ? body.map(() => ({})) : {});
+
+export const wrongContainer = (body) => (Array.isArray(body) ? {} : []);
+
+// The first list in the body (the body itself, or a field
+// such as `markets` / `trades` / `rows`) grown to n entries
+export const hugeList = (body, n = 300) => {
+  const grow = (list) => Array.from({ length: n }, (_, i) => {
+    const row = list[i % list.length];
+    return isPlainObject(row) ? { ...row } : row;
+  });
+  if (Array.isArray(body)) return body.length ? grow(body) : body;
+  if (!isPlainObject(body)) return body;
+  const key = Object.keys(body).find((k) => Array.isArray(body[k]) && body[k].length);
+  return key ? { ...body, [key]: grow(body[key]) } : body;
+};
+
+
+
+
+
+
+
+// -----------------------------------------------------------
+// VARIANTS
+// -----------------------------------------------------------
+//
+// Every generated test: its name, the msw response it builds
+// from a copy of the fixture, and what the page must do with
+// that answer — 'failed' (show the failure), 'login' (restart
+// at /login), 'survives' (stand without crashing), 'hostile'
+// (stand, with markup rendered as text), 'loading' (hold its
+// loading state) or 'loaded' (show the data). A failure
+// variant also carries what QueryError shows for it: the
+// summary, and the backend's sentence as the
+// detail when the answer carried one. The huge list gets a
+// minute instead of the suite's 20 s: 300 entries on a whole
+// page take up to ~16 s when every core is busy, and the
+// variant is about surviving, not speed.
+//
+// Used by:
+//   - describeEndpointContract (below)
+// -----------------------------------------------------------
+
+const jsonResponse = (body, status = 200) => HttpResponse.json(body, { status });
+
+export const VARIANTS = [
+  { name: '500 { error } → the failure is shown', respond: () => jsonResponse(apiError('internal server error'), 500), expect: 'failed', says: { summary: SAYS.server, detail: 'internal server error' } },
+  { name: '400 { error } → the failure is shown', respond: () => jsonResponse(apiError('limit must be between 1 and 200'), 400), expect: 'failed', says: { summary: SAYS.badRequest, detail: 'limit must be between 1 and 200' } },
+  { name: '404 { error } → the failure is shown', respond: () => jsonResponse(apiError('not found'), 404), expect: 'failed', says: { summary: SAYS.notFound, detail: 'not found' } },
+  { name: '503 statement timeout → the failure is shown', respond: () => jsonResponse(apiError('the query took too long — narrow the time window or the filters'), 503), expect: 'failed', says: { summary: SAYS.timeout, detail: 'the query took too long — narrow the time window or the filters' } },
+  { name: 'HTML error page from the proxy (502) → the failure is shown', respond: () => new HttpResponse('<html><body><h1>502 Bad Gateway</h1></body></html>', { status: 502, headers: { 'Content-Type': 'text/html' } }), expect: 'failed', says: { summary: SAYS.unreachable, detail: null } },
+  { name: 'status 500 with an empty body → the failure is shown', respond: () => new HttpResponse(null, { status: 500 }), expect: 'failed', says: { summary: SAYS.server, detail: null } },
+  { name: 'connection dropped → the failure is shown', respond: () => HttpResponse.error(), expect: 'failed', says: { summary: SAYS.network, detail: null } },
+  { name: '401 session gone → the page restarts at /login', respond: () => jsonResponse(apiError('not logged in'), 401), expect: 'login' },
+  { name: 'empty 200 body → page survives', respond: () => new HttpResponse(null, { status: 200 }), expect: 'survives' },
+  { name: 'JSON null → page survives', respond: () => jsonResponse(null), expect: 'survives' },
+  { name: 'a JSON string → page survives', respond: () => jsonResponse('unexpected'), expect: 'survives' },
+  { name: 'a JSON number → page survives', respond: () => jsonResponse(42), expect: 'survives' },
+  { name: 'wrong container (object for a list, list for an object) → page survives', respond: (fx) => jsonResponse(wrongContainer(fx)), expect: 'survives' },
+  { name: 'every field missing → page survives', respond: (fx) => jsonResponse(missingFields(fx)), expect: 'survives' },
+  { name: 'every leaf null → page survives', respond: (fx) => jsonResponse(nullLeaves(fx)), expect: 'survives' },
+  { name: 'types swapped (numbers as strings, strings as numbers) → page survives', respond: (fx) => jsonResponse(swapTypes(fx)), expect: 'survives' },
+  { name: 'unknown extra fields → page survives and still shows the data', respond: (fx) => jsonResponse(withExtraFields(fx)), expect: 'loaded' },
+  { name: 'a huge list (300 entries) → page survives', respond: (fx) => jsonResponse(hugeList(fx)), expect: 'survives', timeout: 60000 },
+  { name: 'hostile strings (unicode + markup) → rendered as text, never as elements', respond: (fx) => jsonResponse(hostileStrings(fx)), expect: 'hostile' },
+  { name: 'a hanging request → the loading state holds, nothing crashes', respond: () => new Promise(() => {}), expect: 'loading' },
+  { name: 'a slow answer (200 ms) → the data lands', respond: async (fx) => { await new Promise((r) => setTimeout(r, 200)); return jsonResponse(fx); }, expect: 'loaded' },
+];
+
+
+
+
+
+
+
+// -----------------------------------------------------------
+// describeEndpointContract
+// -----------------------------------------------------------
+//
+// Generates the matrix for one endpoint: a describe block
+// named after its method and route, one test per variant. The
+// page test names the endpoint by its route under the API
+// prefix (msw params allowed) and method (a GET unless it
+// says otherwise) and hands over the happy body, of which
+// every variant gets a fresh copy; the rest is what this page
+// understands.
+//
+// `render` mounts the page; it may be async — an endpoint the
+// page calls only after a click renders and clicks there, and
+// is awaited. `chrome` runs after every variant: the page
+// must still show its own frame. `loaded` is awaited for the
+// variants that end with data on screen, `failed` for the
+// failure variants — handed the variant's `says` (summary and
+// detail), for a page that shows QueryError to assert exactly
+// that; a page with no visible failure state asserts what it
+// shows instead — and the optional `loading` must hold while
+// the request hangs. `route` is where the page stands, the
+// path the 401 variant expects in the login redirect's
+// ?next=. `only` narrows the run to the variants it names;
+// `skip` and `pins` map a variant's name to a reason — a
+// skipped variant is listed with its reason, a pinned one runs
+// as it.fails with the bug in its title.
+//
+// Used by:
+//   - page and panel tests
+// -----------------------------------------------------------
+
+export function describeEndpointContract({ path, method = 'get', fixture, render, chrome, loaded, failed, loading, route = '/', only, skip = {}, pins = {} }) {
+
+  const variants = only ? VARIANTS.filter((v) => only.includes(v.name)) : VARIANTS;
+
+  describe(`backend contract — ${method.toUpperCase()} ${path}`, () => {
+
+    for (const variant of variants) {
+      if (variant.name in skip) {
+        it.skip(`${variant.name} (skipped: ${skip[variant.name]})`, () => {});
+        continue;
+      }
+
+      const runner = variant.name in pins ? it.fails : it;
+      const title = variant.name in pins ? `${variant.name} — PINNED KNOWN BUG: ${pins[variant.name]}` : variant.name;
+
+      runner(title, async () => {
+        let answered = false;
+        server.use(http[method](url(api(path)), async () => {
+          answered = true;
+          return variant.respond(structuredClone(fixture));
+        }));
+
+        // The 401 reaction is a hard navigation — recorded by
+        // the double instead of leaving the page
+        const location = variant.expect === 'login' ? installLocationDouble(route) : null;
+
+        await render();
+
+        if (variant.expect === 'login') {
+          await waitFor(() => expect(answered).toBe(true));
+          await waitFor(() => expect(location.navigations.some((to) => to.startsWith('/login'))).toBe(true));
+          const target = location.navigations.find((to) => to.startsWith('/login'));
+          const next = route === '/' ? '/login' : `/login?next=${encodeURIComponent(route)}`;
+          expect(target).toBe(next);
+          return;
+        }
+
+        if (variant.expect === 'loading') {
+          // The request is in flight and stays so: the page must
+          // show its loading state (when it has one) and nothing
+          // else
+          await waitFor(() => expect(answered).toBe(true));
+          await settle();
+          if (loading) await waitFor(() => expect(loading()).toBeTruthy());
+          expectNoCrash();
+          if (chrome) expect(chrome()).toBeTruthy();
+          return;
+        }
+
+        if (variant.expect === 'failed') {
+          await waitFor(() => expect(answered).toBe(true));
+          await failed(variant.says);
+          expectNoCrash();
+          if (chrome) expect(chrome()).toBeTruthy();
+          return;
+        }
+
+        if (variant.expect === 'loaded') {
+          await loaded();
+          expectNoCrash();
+          if (chrome) expect(chrome()).toBeTruthy();
+          return;
+        }
+
+        // 'survives' and 'hostile': wait for the answer to be
+        // processed, then the page must simply still stand
+        await waitFor(() => expect(answered).toBe(true));
+        await settle();
+        expectNoCrash();
+        if (chrome) expect(chrome()).toBeTruthy();
+        if (variant.expect === 'hostile') {
+          expect(document.querySelector('script')).toBeNull();
+          expect(document.querySelector('img[src="x"]')).toBeNull();
+        }
+      }, variant.timeout);
+    }
+  });
+}
+
+
+
+
+
+
+
+// -----------------------------------------------------------
+// expectQueryError
+// -----------------------------------------------------------
+//
+// The standard `failed` assertion: the red QueryError alert
+// with the variant's summary, and the backend's
+// sentence under it whenever the answer carried one.
+//
+// Used by:
+//   - page and panel tests whose failure is a QueryError
+// -----------------------------------------------------------
+
+export async function expectQueryError(says) {
+  const alert = await screen.findByText(says.summary);
+  expect(alert).toBeInTheDocument();
+  if (says.detail) expect(screen.getAllByText(says.detail).length).toBeGreaterThan(0);
+}
+
+
+
+
+
+
+
+// -----------------------------------------------------------
+// settle / expectNoCrash
+// -----------------------------------------------------------
+//
+// settle lets React flush the state updates an answered
+// request triggers (a wait of a few macrotasks inside act —
+// 30 ms unless the caller names another — so the updates are
+// not reported as un-acted); expectNoCrash checks that the
+// test net of renderPage (data-testid render-crashed) did not
+// catch a render error, and fails with its message if it did.
+// The app has no error boundary of its own: in production a
+// crash like that blanks the whole page.
+//
+// Used by:
+//   - describeEndpointContract (above), page tests, the route
+//     sweep
+// -----------------------------------------------------------
+
+export async function settle(ms = 30) {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+export function expectNoCrash() {
+  const crashed = screen.queryByTestId('render-crashed');
+  if (crashed) throw new Error(crashed.textContent);
+}
