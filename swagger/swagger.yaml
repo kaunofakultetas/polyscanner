@@ -1,0 +1,3562 @@
+openapi: 3.0.3
+info:
+  title: Polyscanner API
+  description: |
+    JSON API of the Polyscanner Polymarket analysis platform: ingestion health, the
+    market catalog with trading stats, holders and hourly candles, raw on-chain
+    fills, wallet profiles with positions and PnL, a wallet leaderboard — and the
+    operations side: the GUI login and the system panel (streams, jobs, pauses,
+    retries, compression, reconciliation, the audit log).
+
+    Served by the Django backend behind the Caddy endpoint under `/django/*` (the
+    prefix is part of every path); the endpoint refuses cross-origin requests.
+
+    ## Authentication
+
+    Every route except `/django/api/health` and `/django/api/auth/*` needs a GUI
+    session (`cookieAuth`): `POST /django/api/auth/login` with the administrator's
+    email and password sets the `polyscanner_session` cookie — HttpOnly,
+    SameSite=Strict, a server-side session that ends with the browser and after
+    12 hours at the latest. Without a valid session (never logged in, logged out,
+    expired, or the account deactivated since — the account is re-read on every
+    request) a route answers `401 {"error": "not logged in"}` before anything
+    else, unknown paths under `/django/api/` included. After 5 failed logins for
+    one account within 15 minutes, further attempts get `429` until the window has
+    passed.
+
+    ## Conventions
+
+    - **JSON everywhere.** Errors are `{"error": "<message>"}` with status `400`
+      (bad parameter or body — the message says which), `401` (no session), `404`
+      (unknown market, wallet, job, stream, run or path), `405` (wrong method —
+      the `Allow` header names the right one: GET/HEAD for reads, POST for
+      actions), `429` (login throttled) or `503` (a query ran into its statement
+      timeout — narrow the window — or the database is down).
+    - **Actions** are POSTs with a JSON object body (an empty body counts as `{}`).
+      Every one, successful or not, leaves an audit log entry. They never touch a
+      process directly: pauses are switches the daemons read between steps, job
+      runs are queued for the cron dispatcher, which starts them within a minute.
+    - **Timestamps** are ISO-8601 in UTC with a `Z` suffix, whole seconds, e.g.
+      `2026-09-27T19:35:43Z`. Time *parameters* accept ISO-8601 (a date, or a
+      date-time with or without offset — naive means UTC; URL-encode a `+` offset
+      as `%2B`) or unix seconds.
+    - **Identifiers** are lowercase: addresses `0x` + 40 hex, condition ids `0x` +
+      64 hex (malformed → `400`). uint256 token ids are decimal **strings**.
+    - **token1-equivalent prices.** A market has two outcome tokens: outcome index 0
+      (token1, "answer1", usually "Yes") and index 1 (token2). `price1` is the
+      token1-equivalent price (the probability of outcome 0); token2 trades at
+      `1 − price1`. Candles and PnL use it throughout.
+    - **Positions and PnL** (exact, token1-equivalent): `position1` is the net
+      position in token1 units (positive = long outcome 0, negative = long outcome
+      1). Resolved market: `pnl = cash + payout1 · position1` (`pnl_kind:
+      realized`; `payout1` is 1 / 0, or the split share for a cancelled market).
+      Open market: `pnl = cash + mark_price1 · position1` (`pnl_kind: marked`, at
+      the market's last maker-fill price).
+    - **Volume** counts maker fills only: one match is k maker rows + 1 taker row in
+      the fills table.
+    - **`ready` flags.** The analytics aggregates (per wallet × market ledger and
+      per-market stats) are bootstrapped from the trade tape and then maintained
+      live; while a bootstrap runs, `ready` is `false` and aggregate-backed parts
+      are empty or partial. Wallet stats are rebuilt nightly after that.
+    - **Pagination.** Lists: `limit` / `offset` plus `has_more` (no totals). Fills:
+      keyset — pass the previous page's `next_cursor` as `cursor` (with the same
+      `since` / `until`); `next_cursor` is `null` on the last page.
+  version: 2.0.0
+
+servers:
+  - url: /
+    description: Same origin (behind the Caddy endpoint)
+
+# Every operation needs the session unless it says
+# `security: []` (health and auth/*)
+security:
+  - cookieAuth: []
+
+tags:
+  - name: Auth
+    description: The GUI login
+  - name: System
+    description: Pipeline health
+  - name: Markets
+    description: Catalog, trading stats, holders, candles and recent fills
+  - name: Wallets
+    description: Wallet profiles, positions, fills and the leaderboard
+  - name: Edges
+    description: The research studies behind every edge — findings and chart data
+  - name: Signals
+    description: Research-backed signals (placeholder)
+  - name: Updown
+    description: Live crypto up/down windows — identification on chain, Binance fair value vs the market, monitors
+  - name: Control
+    description: The system panel — streams, jobs, pauses, retries, compression, reconciliation, audit log
+
+paths:
+
+  # ──────────────────────────────────────────────
+  # Auth
+  # ──────────────────────────────────────────────
+
+  /django/api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: |
+        Checks the administrator's email (trimmed, case-insensitive) and password
+        and starts a fresh session — the answer sets the `polyscanner_session`
+        cookie. A wrong password and an unknown or deactivated account get the
+        same `401`, in the same time. After 5 failed attempts for one account
+        within 15 minutes, further attempts are refused with `429` before the
+        password is even checked — not even the right one gets in until the
+        window has passed. A `400` or `429` does not count as a failure.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Logged in
+          headers:
+            Set-Cookie:
+              description: "`polyscanner_session=…; HttpOnly; Path=/; SameSite=Strict` — a browser-session cookie"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          description: Wrong email or password
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: wrong email or password
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/Throttled"
+
+  /django/api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log out
+      description: |
+        Ends the session server-side (the cookie then points at nothing). `200`
+        with or without a session; no body needed.
+      security: []
+      responses:
+        "200":
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoggedOut"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/auth/me:
+    get:
+      tags: [Auth]
+      summary: The logged-in account
+      description: |
+        Who the session belongs to; `401` without a live session (never logged
+        in, logged out, expired, or the account deactivated since). The GUI calls
+        it on every page load.
+      security: []
+      responses:
+        "200":
+          description: The account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  # ──────────────────────────────────────────────
+  # System
+  # ──────────────────────────────────────────────
+
+  /django/api/health:
+    get:
+      tags: [System]
+      summary: Ingestion health
+      description: |
+        Everything that says whether the pipeline is alive, from a handful of cheap,
+        index-backed queries (no RPC calls): per chain stream the live tail
+        (`next_block`, seconds since it last stepped, its last error) and the
+        backfill ledger (blocks done / total, segments by status), the age of the
+        newest chain fill (over the last day), the analytics `aggregates_ready`
+        flag, the trades compression policy (paused on purpose during the chain
+        backfill — a flag, not a problem) and the newest reconciliation run.
+
+        `status` is `ok`, or `degraded` with the reasons in `problems` (a failed or
+        idle live tail, no fresh chain fills, backfill segments in error, a failed
+        reconciliation). `503` with status `down` when the database is unreachable
+        or does not answer in time.
+
+        Public — no session needed (the uptime probe).
+      security: []
+      responses:
+        "200":
+          description: The health document
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: The database is unreachable or too slow
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthDown"
+
+  # ──────────────────────────────────────────────
+  # Markets
+  # ──────────────────────────────────────────────
+
+  /django/api/markets:
+    get:
+      tags: [Markets]
+      summary: List / search traded markets
+      description: |
+        Markets with trading stats (one row per traded market), their catalog
+        fields and resolution. Sorted by maker-fill volume or by the last trade.
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring of the question (3–200 characters, matched literally)
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Category"
+        - name: status
+          in: query
+          description: "`open` = no resolution yet, `resolved`, or `all`"
+          schema:
+            type: string
+            enum: [all, open, resolved]
+            default: all
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [volume, recent]
+            default: volume
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        "200":
+          description: One page of markets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/markets/{condition_id}:
+    get:
+      tags: [Markets]
+      summary: One market
+      description: |
+        Catalog fields and event, outcome tokens, resolution, trading stats, and the
+        top 20 holders on each side (`long` = net long outcome 0, `short` = net long
+        outcome 1) with entry prices and PnL. Holders are only listed once the
+        aggregates are ready.
+      parameters:
+        - $ref: "#/components/parameters/ConditionId"
+      responses:
+        "200":
+          description: The market
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/markets/{condition_id}/candles:
+    get:
+      tags: [Markets]
+      summary: Hourly candles
+      description: |
+        Hourly token1-equivalent OHLC, VWAP, maker volume and fill count from the
+        `market_candles_1h` continuous aggregate. Without `since`/`until` the window
+        is the market's life (first to last trade; the last 7 days when it has no
+        stats), capped to its last 90 days; with only `since`, it runs 90 days from
+        there (at most until now). One call spans at most 90 days (`400` beyond);
+        the window is widened to whole hours.
+
+        Only materialized buckets and the last 6 hours (aggregated live) are ever
+        read. When part of the window lies in between, `complete` is `false`,
+        `materialized_until` says how far the materialization goes and `note`
+        explains; those buckets appear once the refresh has materialized them.
+      parameters:
+        - $ref: "#/components/parameters/ConditionId"
+        - $ref: "#/components/parameters/Since"
+        - $ref: "#/components/parameters/Until"
+      responses:
+        "200":
+          description: The candle series
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandleSeries"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/markets/{condition_id}/trades:
+    get:
+      tags: [Markets]
+      summary: Recent fills of a market
+      description: |
+        Raw fills of the market, newest first, from a window inside the **last 7
+        days** (default: the last 24 hours) — older history is served as candles
+        (`400` with that hint). Keyset-paginated.
+      parameters:
+        - $ref: "#/components/parameters/ConditionId"
+        - name: since
+          in: query
+          description: Window start (default `until` − 24 h); not older than 7 days
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Until"
+        - name: role
+          in: query
+          description: "`maker`, `taker` or `all` rows (count maker rows for volume)"
+          schema:
+            type: string
+            enum: [all, maker, taker]
+            default: all
+        - $ref: "#/components/parameters/TradesLimit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of fills
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketTrades"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/markets/{condition_id}/smart-money:
+    get:
+      tags: [Markets]
+      summary: Where the skilled wallets stand in a market
+      description: |
+        Holders long / short of token1 (|position| > 1 token) among the skilled
+        tiers (`top1` + `top` of `skill_tier`; `skill_tier_ud` in crypto up/down)
+        and the bottom tier, their net position and net USD flow (+ = toward
+        token1) since open, over 24 h and 1 h, whale and new-wallet flow, the taker
+        imbalance, and the ten biggest skilled holders by |position| × skill.
+        `price.stale_bucket` says how stale the market is — research/signals
+        measured the flow's value by that bucket: none while the market trades,
+        most of it past 24 h. **Analytics, not a trade signal:** no rule built on
+        this flow beat costs out of sample. `ready` is `false` (sections `null`)
+        until the aggregates are live and the nightly wallet stats have run.
+      parameters:
+        - $ref: "#/components/parameters/ConditionId"
+      responses:
+        "200":
+          description: The panel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SmartMoney"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  # ──────────────────────────────────────────────
+  # Wallets
+  # ──────────────────────────────────────────────
+
+  /django/api/wallets/{address}:
+    get:
+      tags: [Wallets]
+      summary: Wallet profile and positions
+      description: |
+        The wallet's stats (`null` plus `stats_note` until the nightly rebuild has
+        computed them) and one page of its positions — every market it traded,
+        closed positions included — with realized or marked PnL. `404` when the
+        aggregates are ready and the wallet has neither stats nor positions; while
+        they are not ready, `ready` is `false` and the positions list is empty.
+      parameters:
+        - $ref: "#/components/parameters/Address"
+        - name: sort
+          in: query
+          description: "`pnl` = by absolute PnL, biggest first; `recent` = by last trade"
+          schema:
+            type: string
+            enum: [pnl, recent]
+            default: pnl
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100000
+            default: 0
+      responses:
+        "200":
+          description: The wallet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/wallets/{address}/trades:
+    get:
+      tags: [Wallets]
+      summary: Fills of a wallet
+      description: |
+        The wallet's own fills (it signed the order), newest first, in a window of at
+        most 90 days anywhere in history (default: the last 30 days), optionally for
+        one market. Keyset-paginated. An address without fills gets an empty page.
+      parameters:
+        - $ref: "#/components/parameters/Address"
+        - name: since
+          in: query
+          description: Window start (default `until` − 30 days); the window spans at most 90 days
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Until"
+        - name: condition_id
+          in: query
+          description: Only fills in this market
+          schema:
+            type: string
+            pattern: "^0x[0-9a-fA-F]{64}$"
+        - $ref: "#/components/parameters/TradesLimit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of fills
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletTrades"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/leaderboard:
+    get:
+      tags: [Wallets]
+      summary: Ranked wallets
+      description: |
+        Wallet stats ranked by a metric, best first; wallets whose metric is null
+        are not ranked. `ready` is `false` (and the list empty) until the first
+        nightly stats rebuild.
+      parameters:
+        - name: metric
+          in: query
+          description: "`pnl` (resolved PnL), `roi`, `volume` (USD), `skill_score` or `skill_score_ud` (crypto up/down skill), `informed_score` or `informed_score_ud` (markout informedness). The t-score rankings leave out wallets under $10k of turnover (research/skill: their near-zero variance tops a raw t-score list)."
+          schema:
+            type: string
+            enum: [pnl, roi, volume, skill_score, skill_score_ud, informed_score, informed_score_ud]
+            default: pnl
+        - name: min_markets
+          in: query
+          description: Minimum number of RESOLVED markets traded (`n_resolved`) — the sample every result metric is computed on
+          schema:
+            type: integer
+            minimum: 0
+            default: 20
+        - name: category
+          in: query
+          description: The wallet's most-traded category (`top_category`)
+          schema:
+            $ref: "#/components/schemas/Category"
+        - name: archetype
+          in: query
+          description: Trader archetype label (lowercase letters, digits, `_`)
+          schema:
+            type: string
+        - name: tier
+          in: query
+          description: "Skill tier of the metric's domain (`skill_tier`, or `skill_tier_ud` when the metric is `skill_score_ud` or `informed_score_ud`)"
+          schema:
+            type: string
+            enum: [top1, top, bot]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        "200":
+          description: The ranking
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Leaderboard"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  # ──────────────────────────────────────────────
+  # Signals
+  # ──────────────────────────────────────────────
+
+  /django/api/edges:
+    get:
+      tags: [Edges]
+      summary: The research studies behind the edges
+      description: |
+        Every study loaded by `manage.py load_research` (the `load_research` job):
+        title, executive summary as markdown, how many result tables it carries.
+        An empty list before the first load.
+      responses:
+        "200":
+          description: The loaded studies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EdgesList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /django/api/edges/calibration/live:
+    get:
+      tags: [Edges]
+      summary: Live recalibration gaps (information, not a trade signal)
+      description: |
+        Every market with two-sided maker fills in the last `window` minutes:
+        the point-in-time mid `p_pit`, the recalibrated probability `p_adj` under
+        its group's fit (research/calibration), `edge1 = p_adj − p_pit`, the observed
+        half-spread and whether the gap clears spread + 1% fee + 1% margin. Biggest
+        |edge1| first. The calibration study found no rule that survives costs out
+        of sample — treat this as information. Chain-discovered up/down markets
+        carry no text, so their window and fit are unknown and they are omitted.
+      parameters:
+        - name: window
+          in: query
+          schema: {type: integer, minimum: 5, maximum: 240, default: 60}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 100}
+        - $ref: "#/components/parameters/Category"
+        - name: actionable
+          in: query
+          description: "`1` / `true`: only gaps that clear the costs"
+          schema: {type: string, enum: ["1", "true", "0", "false"]}
+      responses:
+        "200":
+          description: The live gaps
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CalibrationLive"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /django/api/edges/{study}:
+    get:
+      tags: [Edges]
+      summary: One study — findings and its result-table index
+      parameters:
+        - name: study
+          in: path
+          required: true
+          description: Study folder name under research/ (e.g. `calibration`)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The study's findings markdown and table index
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EdgesStudy"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /django/api/edges/{study}/results/{name}:
+    get:
+      tags: [Edges]
+      summary: One result table of a study (chart data)
+      parameters:
+        - name: study
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          description: The CSV's file stem under research/<study>/results/
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Columns and rows (numbers numeric, empty cells null)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EdgesResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /django/api/signals:
+    get:
+      tags: [Signals]
+      summary: The smart-money scanner
+      description: |
+        Every live (traded within 14 days), unresolved market where skilled
+        wallets hold a position or traded in the last 24 h: skilled holders long /
+        short of token1, their net position and net USD flow since open and over
+        24 h, bottom-tier 24 h flow — rebuilt hourly. **Analytics, not trade
+        triggers:** research/signals found the flow a little informative beyond
+        the price (mostly where the price is stale), no rule on it beat costs,
+        and its information half-life is ~5 minutes (`note` carries this).
+        `ready` is `false` until the first refresh after the nightly wallet stats.
+      parameters:
+        - name: sort
+          in: query
+          description: "`net_open` (|skilled net flow since open|), `net_24h`, `holders` (long + short) or `lean` (|long − short|); biggest first"
+          schema:
+            type: string
+            enum: [net_open, net_24h, holders, lean]
+            default: net_open
+        - $ref: "#/components/parameters/Category"
+        - name: min_holders
+          in: query
+          description: Minimum skilled holders long or short
+          schema:
+            type: integer
+            minimum: 0
+            default: 3
+        - name: stale
+          in: query
+          description: Only markets whose last fill is older than 1 h / 24 h
+          schema:
+            type: string
+            enum: [any, 1h, 24h]
+            default: any
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: The scanner page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Signals"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  # ──────────────────────────────────────────────
+  # Up/Down
+  # ──────────────────────────────────────────────
+
+  /django/api/updown/live:
+    get:
+      tags: [Updown]
+      summary: Live crypto up/down windows — Binance fair value vs the market
+      description: |
+        Every crypto up/down window of a priced horizon (5m / 15m / 4h, the `<coin>
+        Up or Down` series; the 1h / 1d series are identified but have no
+        fair value, so they are not listed) with `start − 5 min ≤ now < end` whose
+        asset is identified — the windows of the 2026 contract generation (`method`
+        `v3_request`) and the crypto resolver's; where a V3 window stands for an
+        asset, horizon and start, the resolver's untraded window of that slot is
+        left out: the Binance
+        fair value of research/crypto_updown P3 — `FV = Φ(ln(S_t/S_open) /
+        √(k²σ²·(settle − t) + s²))`, `FV_cal = ε/2 + (1 − ε)·FV` — next to the market's
+        last on-chain maker price `p_last` and `gap = FV_cal − p_last`. The resolving
+        feed samples before the nominal boundaries (re-validated on September 2026
+        data): open and settle are `start` / `end` shifted by −35 s (5m), −29 s (15m),
+        0 (4h); FV is 0.5 before the open sample and settled after the settle sample
+        (`start`, `end` and `t_rem` stay nominal). A V3 window's feed reports a
+        60-second average: its open and settle are the mean of the 60 one-second
+        closes ending 4 s before `start` / `end`, `s_t` counts the seconds of the
+        settle average that have passed, and `sigma_estimator`, `k`, `eps` and
+        `noise_bp` are the V3 feeds' own (validated on December 2026 data).
+        Market prices come from the chain, which ingestion reads
+        ~100 s behind the head (`fills_through`), so `p_last_age_s` is never small.
+        One snapshot per second is shared by all pollers. Information, not a trade
+        signal.
+      parameters:
+        - name: asset
+          in: query
+          schema:
+            type: string
+            enum: [btc, eth, sol, xrp, doge, bnb, zec, hype]
+        - name: horizon
+          in: query
+          schema:
+            type: string
+            enum: [5m, 15m, 4h]
+      responses:
+        "200":
+          description: The live windows
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdownLive"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/updown/windows/{condition_id}:
+    get:
+      tags: [Updown]
+      summary: One up/down window — its FV-vs-market path and outcome
+      description: |
+        The window's identification, its FV parameters and a point every `step`
+        seconds from the start to min(end, now): Binance close `s`, `sigma`, `fv`,
+        `fv_cal`, the market's `p_last` as of that second and its age, `gap` —
+        reconstructed from the stored 1 s klines and the market's maker fills —
+        plus the outcome once resolved (chain payout) next to the Binance proxy
+        (mean of the three 1 s closes before the settle sample vs before the open
+        sample — the boundaries shifted by −35 s for 5m, −29 s for 15m, 0 for 4h;
+        for a V3 window the mean of the 60 one-second closes ending 4 s before
+        each boundary, and `s` is the settle estimate while that average runs).
+        A window that cannot be priced — asset or start unknown, or a 1h / 1d window —
+        returns its identification and chain outcome only (`params` null, `series`
+        empty, `proxy_up` null).
+      parameters:
+        - $ref: "#/components/parameters/ConditionId"
+        - name: step
+          in: query
+          description: Seconds between points (default 1; 10 for 4h windows)
+          schema: {type: integer, minimum: 1, maximum: 300}
+      responses:
+        "200":
+          description: The window's series
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdownWindowSeries"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/updown/health:
+    get:
+      tags: [Updown]
+      summary: Up/down identification and reference-feed monitors
+      description: |
+        research/updown_identify D5 plus the feed: identification coverage of the
+        last `hours` of creations and the share with a registered creator (a
+        window named by its own V3 request counts as identified), the V3 coin
+        requests left without a window, the unlabelled creators, the creation
+        lead's drift from 86,033 s, Binance-proxy vs chain-outcome agreement over
+        the last 6 h, the resolution timing of the windows that ended in the last
+        `hours`, the reference feed's age per symbol, the polyscanner-reference
+        heartbeat and the last runs of the identify / learn jobs. The proxy and
+        resolution checks take a slot once: an old window with a V3 window of the
+        same asset, horizon and start is left out. `status` is `degraded` with
+        reasons in `problems`. Cached 60 s.
+      parameters:
+        - name: hours
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 168, default: 24}
+      responses:
+        "200":
+          description: The monitors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdownHealth"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Timeout"
+
+  /django/api/updown/efficiency:
+    get:
+      tags: [Updown]
+      summary: The daily efficiency monitor (research/crypto_updown P5)
+      description: |
+        Per UTC day × asset × horizon of resolved windows: fair-value jumps (|ΔFV over
+        3 s| ≥ 0.10 with a market price ≤ 10 s old), the share of the jump the market
+        price absorbed after 2 / 4 / 6 / 30 s (research TEST: 15% / 62% / 84% / 95%),
+        taker volume in the jump direction 1–10 s after an event (`pickoff_usd`) and its
+        realized PnL per $, and the share of all taker notional executed at least 0.05 /
+        0.20 better than the same-second fair value (research TEST: 13–14% / 0.7–1.7%).
+        Computed nightly for days whose fills are fully ingested. A slot (asset, horizon,
+        start) counts once: where a V3 window stands, the old resolver's untraded window
+        of that slot is left out; a day with a V3 window from before the V3 exchange's
+        fills are complete is not computed.
+      parameters:
+        - name: asset
+          in: query
+          schema:
+            type: string
+            enum: [btc, eth, sol, xrp, doge, bnb, zec, hype]
+        - name: horizon
+          in: query
+          schema:
+            type: string
+            enum: [5m, 15m, 4h]
+        - name: days
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 180, default: 30}
+      responses:
+        "200":
+          description: The daily rows, newest day first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdownEfficiency"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ──────────────────────────────────────────────
+  # Control
+  # ──────────────────────────────────────────────
+
+  /django/api/control/overview:
+    get:
+      tags: [Control]
+      summary: The system panel
+      description: |
+        Everything the GUI's system page shows, in one response, from cheap
+        queries and the live daemon's heartbeat (no RPC call is made): per chain
+        stream the live tail, the backfill ledger and the pause switches; the job
+        registry with each job's switch and newest run; daemon liveness (the live
+        daemon's last tick, fresh backfill workers); the trades compression
+        policy; the candle materialization watermark; the analytics handover
+        state; the 10 newest reconciliation runs; the database size and the
+        ingestion configuration (RPC URLs masked).
+      responses:
+        "200":
+          description: The panel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlOverview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/jobs/runs:
+    get:
+      tags: [Control]
+      summary: Job run history
+      description: |
+        Runs newest first (by id), optionally of one job only, without their
+        output tails.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: name
+          in: query
+          description: Only this job's runs (an unknown job is a `400`)
+          schema:
+            type: string
+            example: verify_ingestion
+      responses:
+        "200":
+          description: The runs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobRunList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/jobs/runs/{run_id}:
+    get:
+      tags: [Control]
+      summary: One job run
+      description: |
+        One run with the tail of its output — poll it after queuing a run until
+        `status` is final (`ok`, `failed` or `skipped`).
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobRunDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No such run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/jobs/{name}:
+    post:
+      tags: [Control]
+      summary: Enable or disable a job
+      description: |
+        Switches a job's cron runs on or off: a disabled job's scheduled runs are
+        recorded as `skipped` ("job is disabled"); manual runs still work. The
+        switch is a database row, so it outlives restarts; a job nobody has
+        switched off is enabled.
+      parameters:
+        - $ref: "#/components/parameters/JobName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobToggleRequest"
+      responses:
+        "200":
+          description: The job's new switch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobToggle"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UnknownJob"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/jobs/{name}/run:
+    post:
+      tags: [Control]
+      summary: Queue a manual run
+      description: |
+        Queues a run of the job and answers its id; the cron dispatcher starts it
+        within a minute — poll `GET /django/api/control/jobs/runs/{run_id}`. The
+        body carries the job's declared parameters only (the overview's
+        `jobs[].params`, e.g. `refresh_candles`: `since`, `until`), passed to the
+        command as `--<param> <value>`; any other key is a `400`, a null or empty
+        value is left out, `{}` runs the job with its defaults. Runs even when the
+        job is disabled; a run that finds the job already running ends `skipped`.
+      parameters:
+        - $ref: "#/components/parameters/JobName"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobRunRequest"
+      responses:
+        "200":
+          description: Queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobRunQueued"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UnknownJob"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/streams/{stream}/pause:
+    post:
+      tags: [Control]
+      summary: Pause or resume a stream
+      description: |
+        Pauses (or resumes) one chain stream's live tail or its backfill workers.
+        Takes effect after the step in flight — the live daemon checks every tick
+        (~15 s), backfill workers before every step; a step is never cut short.
+        The switch is a database row, so it outlives restarts.
+      parameters:
+        - name: stream
+          in: path
+          required: true
+          description: The chain stream (anything else is a `404`)
+          schema:
+            type: string
+            enum: [fills, discovery]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StreamPauseRequest"
+      responses:
+        "200":
+          description: The switch as set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamPause"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Unknown stream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/segments/retry:
+    post:
+      tags: [Control]
+      summary: Retry failed backfill segments
+      description: |
+        Puts the stream's backfill segments in status `error` back to `pending`
+        with a clean error count and no worker (the last error text is kept), so
+        the workers claim them at once instead of after the 5-minute error
+        back-off. The live tail and segments in any other status are left alone.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SegmentsRetryRequest"
+      responses:
+        "200":
+          description: How many went back to pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SegmentsRetry"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/reconcile:
+    post:
+      tags: [Control]
+      summary: Run a reconciliation now
+      description: |
+        Queues the `verify_ingestion` job — random covered block windows
+        re-fetched from the chain and compared with the trades table, event by
+        event; the result shows up in the overview's `reconciliation`. No body
+        needed.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Nothing to pass — `{}` or no body at all
+      responses:
+        "200":
+          description: Queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobRunQueued"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/compression:
+    post:
+      tags: [Control]
+      summary: Pause or resume trades compression
+      description: |
+        Schedules (`true`) or unschedules (`false`) the TimescaleDB compression
+        policy job of the trades hypertable. It stays paused while the chain
+        backfill writes into old weeks — resume it once the fills backfill is
+        done. `404` when the hypertable has no compression policy.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompressionRequest"
+      responses:
+        "200":
+          description: The policy job as set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompressionState"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The trades hypertable has no compression policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/candles/refresh:
+    post:
+      tags: [Control]
+      summary: Materialize candles over a range
+      description: |
+        Queues the `refresh_candles` job over [`since`, `until`): the
+        `market_candles_1h` continuous aggregate is materialized window by window
+        (its refresh policy only covers the last 3 days). ISO-8601 date or
+        date-time strings, naive = UTC; `until` must be after `since` and defaults
+        to an hour ago. The job gets both bounds converted to UTC.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CandlesRefreshRequest"
+      responses:
+        "200":
+          description: Queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobRunQueued"
+        "400":
+          $ref: "#/components/responses/BadBody"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /django/api/control/audit:
+    get:
+      tags: [Control]
+      summary: The audit log
+      description: |
+        Control actions, logins, failed logins and logouts, newest first. An
+        action's `params` are its body plus its URL parameters.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        "200":
+          description: The newest entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLog"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+components:
+
+  securitySchemes:
+
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: polyscanner_session
+      description: The server-side GUI session that `POST /django/api/auth/login` sets
+
+  parameters:
+
+    ConditionId:
+      name: condition_id
+      in: path
+      required: true
+      description: Market condition id (`0x` + 64 hex, case-insensitive)
+      schema:
+        type: string
+        pattern: "^0x[0-9a-fA-F]{64}$"
+
+    Address:
+      name: address
+      in: path
+      required: true
+      description: Wallet address — the order signer (`0x` + 40 hex, case-insensitive)
+      schema:
+        type: string
+        pattern: "^0x[0-9a-fA-F]{40}$"
+
+    Category:
+      name: category
+      in: query
+      schema:
+        $ref: "#/components/schemas/Category"
+
+    Since:
+      name: since
+      in: query
+      description: Window start (inclusive) — ISO-8601 or unix seconds
+      schema:
+        type: string
+
+    Until:
+      name: until
+      in: query
+      description: Window end (exclusive, default now) — ISO-8601 or unix seconds
+      schema:
+        type: string
+
+    TradesLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 100
+
+    Cursor:
+      name: cursor
+      in: query
+      description: The previous page's `next_cursor`, unchanged (opaque)
+      schema:
+        type: string
+
+    JobName:
+      name: name
+      in: path
+      required: true
+      description: A job of the registry (ops/jobs.py — the overview's `jobs[].name`); anything else is a `404`
+      schema:
+        type: string
+        example: refresh_candles
+
+  responses:
+
+    BadRequest:
+      description: A parameter is malformed or out of range (the message says which)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    NotFound:
+      description: Unknown market or wallet
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    Timeout:
+      description: The query ran into its statement timeout — narrow the window or the filters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    BadBody:
+      description: The body is not a JSON object, or a field is missing or malformed (the message says which)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: body must be a JSON object
+
+    Unauthorized:
+      description: No valid session — log in first
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: not logged in
+
+    MethodNotAllowed:
+      description: Wrong method for this path — the `Allow` header names the right one
+      headers:
+        Allow:
+          schema:
+            type: string
+            example: POST
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    Throttled:
+      description: 5 failed logins for this account within 15 minutes — try again once the window has passed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    UnknownJob:
+      description: No such job in the registry
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: unknown job nope
+
+  schemas:
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+          example: condition_id must be 0x followed by 64 hex characters
+
+    Category:
+      type: string
+      description: Market category (shared classification rules, first match wins)
+      enum: [crypto_updown, sports, crypto_other, economics, politics, weather, culture, other]
+
+    # ── System ────────────────────────────────────
+
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        problems:
+          type: array
+          description: Why the status is degraded (empty when ok)
+          items:
+            type: string
+        time:
+          type: string
+          format: date-time
+        database:
+          type: object
+          properties:
+            reachable:
+              type: boolean
+            latency_ms:
+              type: number
+              description: The first round trip, including the connection setup when the request opened one
+        streams:
+          type: object
+          description: >-
+            Keyed by stream name: `fills` and `discovery`, and — backfill ranges only, never a live tail —
+            `fills_v3` and `discovery_v3`, the history of the 2026 contract generation
+          additionalProperties:
+            $ref: "#/components/schemas/HealthStream"
+        last_chain_trade:
+          type: object
+          properties:
+            time:
+              type: string
+              format: date-time
+              nullable: true
+              description: The newest chain-decoded fill of the last day (null if none)
+            seconds_ago:
+              type: number
+              nullable: true
+        aggregates_ready:
+          type: boolean
+          description: The analytics aggregates are loaded and maintained live
+        compression_policy:
+          $ref: "#/components/schemas/CompressionPolicy"
+        reconciliation:
+          $ref: "#/components/schemas/Reconciliation"
+
+    HealthDown:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [down]
+        problems:
+          type: array
+          items:
+            type: string
+        time:
+          type: string
+          format: date-time
+        database:
+          type: object
+          properties:
+            reachable:
+              type: boolean
+            latency_ms:
+              type: number
+              nullable: true
+
+    HealthStream:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: Discovery only counts when DISCOVERY_ENABLED is on
+        live:
+          $ref: "#/components/schemas/HealthLive"
+        backfill:
+          $ref: "#/components/schemas/HealthBackfill"
+
+    HealthLive:
+      type: object
+      nullable: true
+      description: The stream's live tail (null when it has none)
+      properties:
+        start_block:
+          type: integer
+        next_block:
+          type: integer
+          description: The next block the tail will process
+        rows_written:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+        seconds_since_update:
+          type: number
+        last_error:
+          type: string
+          nullable: true
+          description: The last step's error; null once a step succeeded
+        error_count:
+          type: integer
+
+    HealthBackfill:
+      type: object
+      properties:
+        blocks_done:
+          type: integer
+        blocks_total:
+          type: integer
+        percent:
+          type: number
+          nullable: true
+        rows_written:
+          type: integer
+        segments:
+          type: object
+          description: Backfill segments by status
+          properties:
+            pending:
+              type: integer
+            running:
+              type: integer
+            done:
+              type: integer
+            error:
+              type: integer
+
+    CompressionPolicy:
+      type: object
+      nullable: true
+      description: The trades compression job — `scheduled` is false while the chain backfill runs (on purpose)
+      properties:
+        job_id:
+          type: integer
+        scheduled:
+          type: boolean
+
+    Reconciliation:
+      type: object
+      nullable: true
+      description: The newest reconciliation run (random block windows re-fetched from the chain and compared event by event); null before the first
+      properties:
+        checked_at:
+          type: string
+          format: date-time
+        ok:
+          type: boolean
+        windows:
+          type: integer
+        events_chain:
+          type: integer
+        missing:
+          type: integer
+        extra:
+          type: integer
+        ledger_holes:
+          type: array
+          items: {}
+
+    # ── Markets ───────────────────────────────────
+
+    MarketList:
+      type: object
+      properties:
+        ready:
+          type: boolean
+          description: false while the aggregates are (re)loaded — the list is then partial
+        q:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [all, open, resolved]
+        sort:
+          type: string
+          enum: [volume, recent]
+        limit:
+          type: integer
+        offset:
+          type: integer
+        has_more:
+          type: boolean
+        markets:
+          type: array
+          items:
+            $ref: "#/components/schemas/MarketSummary"
+
+    MarketSummary:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        question:
+          type: string
+          nullable: true
+        slug:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        neg_risk:
+          type: boolean
+          nullable: true
+        outcomes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [open, resolved]
+        winning_index:
+          type: integer
+          nullable: true
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+        volume_usd:
+          type: number
+          description: Maker-fill USD volume
+        n_fills:
+          type: integer
+          description: Maker fills
+        first_trade_at:
+          type: string
+          format: date-time
+        last_trade_at:
+          type: string
+          format: date-time
+        last_price1:
+          type: number
+          nullable: true
+          description: token1-equivalent price of the latest maker fill
+
+    MarketDetail:
+      type: object
+      properties:
+        ready:
+          type: boolean
+          description: The aggregates are ready (stats complete, holders listed)
+        condition_id:
+          type: string
+        question:
+          type: string
+          nullable: true
+          description: null where the catalog has no question text (a tape stub, an unparsed chain question)
+        description:
+          type: string
+          nullable: true
+        slug:
+          type: string
+          nullable: true
+        source:
+          type: string
+          enum: [gamma, chain, tape]
+          description: >-
+            gamma — the Polymarket catalog seed; chain — found by on-chain discovery;
+            tape — known only from the tape's trades (no question, outcomes or resolution)
+        neg_risk:
+          type: boolean
+        neg_risk_market_id:
+          type: string
+          nullable: true
+          description: The group of the market's event — a neg-risk group's id, or the request id of a group of the 2026 contract generation (null when it has none)
+        question_id:
+          type: string
+          nullable: true
+        closed:
+          type: boolean
+          description: Trading has ended — always true once resolved; a few old catalog markets are closed without a resolution
+        outcomes:
+          type: array
+          items:
+            type: string
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/MarketToken"
+        event:
+          $ref: "#/components/schemas/MarketEvent"
+        resolution:
+          $ref: "#/components/schemas/MarketResolution"
+        stats:
+          $ref: "#/components/schemas/MarketStats"
+        holders:
+          $ref: "#/components/schemas/Holders"
+
+    MarketToken:
+      type: object
+      properties:
+        outcome_index:
+          type: integer
+          description: 0 = token1 / answer1, 1 = token2
+        outcome:
+          type: string
+        token_id:
+          type: string
+          description: The ERC-1155 position id (uint256, decimal string)
+          example: "20006732765674855733524007935991362439352594042415161039767275461950712817548"
+
+    MarketEvent:
+      type: object
+      nullable: true
+      description: >-
+        The market's event: a Gamma event of the catalog seed, or the neg-risk group a
+        question discovered on chain belongs to. Null for a market in neither.
+      properties:
+        id:
+          type: string
+          nullable: true
+          description: The Gamma event id (null for a group whose chain text carries none)
+        slug:
+          type: string
+          nullable: true
+          description: The Gamma slug (catalog events only)
+        title:
+          type: string
+          nullable: true
+          description: Null for a neg-risk group prepared before the scanned chain range
+
+    MarketResolution:
+      type: object
+      nullable: true
+      properties:
+        payout_numerators:
+          type: array
+          items:
+            type: number
+          example: [1, 0]
+        winning_index:
+          type: integer
+          nullable: true
+          description: The sole winner, null for split payouts
+        winning_outcome:
+          type: string
+          nullable: true
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Known for chain resolutions only
+        resolved_block:
+          type: integer
+          nullable: true
+        source:
+          type: string
+          enum: [chain, catalog]
+
+    MarketStats:
+      type: object
+      nullable: true
+      properties:
+        category:
+          type: string
+          nullable: true
+        volume_usd:
+          type: number
+          description: Maker-fill USD volume
+        n_fills:
+          type: integer
+          description: Maker fills
+        n_rows:
+          type: integer
+          description: All fill rows (maker + taker)
+        first_trade_at:
+          type: string
+          format: date-time
+        last_trade_at:
+          type: string
+          format: date-time
+        last_price1:
+          type: number
+          nullable: true
+
+    Holders:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        long:
+          type: array
+          description: Top 20 by position1 (net long outcome 0)
+          items:
+            $ref: "#/components/schemas/Position"
+        short:
+          type: array
+          description: Top 20 by −position1 (net long outcome 1)
+          items:
+            $ref: "#/components/schemas/Position"
+
+    Position:
+      type: object
+      description: One wallet × market ledger row with its PnL
+      properties:
+        address:
+          type: string
+        condition_id:
+          type: string
+        position1:
+          type: number
+          description: Net position in token1 units (positive = long outcome 0)
+        cash:
+          type: number
+          description: Net USD cash flow of the wallet's fills in this market
+        vwap_long1:
+          type: number
+          nullable: true
+          description: Average token1-equivalent price of the long fills
+        vwap_short1:
+          type: number
+          nullable: true
+          description: Average token1-equivalent price of the short fills
+        n_trades:
+          type: integer
+        n_maker:
+          type: integer
+        usd_vol:
+          type: number
+        usd_buy:
+          type: number
+        usd_sell:
+          type: number
+        resolved:
+          type: boolean
+        winning_index:
+          type: integer
+          nullable: true
+        payout1:
+          type: number
+          nullable: true
+          description: Settlement value of one token1 (null while unresolved)
+        mark_price1:
+          type: number
+          nullable: true
+          description: The market's last maker-fill price (token1-equivalent)
+        pnl:
+          type: number
+          nullable: true
+        pnl_kind:
+          type: string
+          nullable: true
+          enum: [realized, marked]
+        first_at:
+          type: string
+          format: date-time
+        last_at:
+          type: string
+          format: date-time
+
+    CandleSeries:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        interval:
+          type: string
+          enum: [1h]
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        materialized_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: Buckets before this come from the materialization — the end of the newest materialized bucket over all markets, normally about an hour ago (null = nothing materialized yet)
+        complete:
+          type: boolean
+          description: false when part of the window was skipped (see note)
+        note:
+          type: string
+          description: Present only when complete is false
+        candles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Candle"
+
+    Candle:
+      type: object
+      properties:
+        time:
+          type: string
+          format: date-time
+          description: Bucket start
+        open:
+          type: number
+        high:
+          type: number
+        low:
+          type: number
+        close:
+          type: number
+        vwap:
+          type: number
+          nullable: true
+        volume_usd:
+          type: number
+        n_fills:
+          type: integer
+
+    MarketTrades:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        role:
+          type: string
+          enum: [all, maker, taker]
+        limit:
+          type: integer
+        trades:
+          type: array
+          items:
+            $ref: "#/components/schemas/Trade"
+        next_cursor:
+          type: string
+          nullable: true
+
+    Trade:
+      type: object
+      description: One on-chain OrderFilled event, from the order signer's point of view
+      properties:
+        time:
+          type: string
+          format: date-time
+        block_number:
+          type: integer
+        tx_hash:
+          type: string
+          pattern: "^0x[0-9a-f]{64}$"
+        log_index:
+          type: integer
+        address:
+          type: string
+          description: The order signer
+        role:
+          type: string
+          enum: [maker, taker]
+          description: taker = the taker order's aggregate record
+        direction:
+          type: string
+          enum: [BUY, SELL]
+          description: The signer's side, for the outcome token in `side`
+        side:
+          type: string
+          nullable: true
+          enum: [token1, token2]
+          description: The outcome token traded (null while the fill's market is not in the catalog yet)
+        price:
+          type: number
+          description: Price of the traded token
+        price1:
+          type: number
+          nullable: true
+          description: token1-equivalent price
+        usd_amount:
+          type: number
+        token_amount:
+          type: number
+        condition_id:
+          type: string
+          nullable: true
+        token_id:
+          type: string
+          nullable: true
+          description: uint256 position id as a decimal string (chain rows only)
+        counterparty:
+          type: string
+          nullable: true
+          description: The event's taker (chain rows only)
+        fee:
+          type: number
+          nullable: true
+          description: In the asset the signer receives (chain rows only)
+        exchange:
+          type: integer
+          nullable: true
+          description: 1/2 = V1 CTF/NegRisk exchange, 3/4 = V2, 5 = the V3 exchange (chain rows only)
+        source:
+          type: string
+          enum: [tape, chain]
+          description: tape = the historical parquet tape (amounts rounded to cents), chain = decoded from chain (exact)
+
+    # ── Wallets ───────────────────────────────────
+
+    WalletDetail:
+      type: object
+      properties:
+        address:
+          type: string
+        ready:
+          type: boolean
+          description: The aggregates are ready (positions listed)
+        stats:
+          $ref: "#/components/schemas/WalletStats"
+        stats_note:
+          type: string
+          description: Present only while stats is null
+        positions:
+          $ref: "#/components/schemas/WalletPositions"
+
+    WalletPositions:
+      type: object
+      properties:
+        sort:
+          type: string
+          enum: [pnl, recent]
+        limit:
+          type: integer
+        offset:
+          type: integer
+        has_more:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WalletPosition"
+
+    WalletPosition:
+      allOf:
+        - $ref: "#/components/schemas/Position"
+        - $ref: "#/components/schemas/WalletPositionMarket"
+
+    WalletPositionMarket:
+      type: object
+      description: The market fields a wallet position carries on top of Position
+      properties:
+        question:
+          type: string
+          nullable: true
+        slug:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        outcomes:
+          type: array
+          items:
+            type: string
+
+    WalletStats:
+      type: object
+      nullable: true
+      description: Rebuilt nightly. Results cover RESOLVED markets only; activity covers everything.
+      properties:
+        n_markets:
+          type: integer
+        n_resolved:
+          type: integer
+        n_trades:
+          type: integer
+        usd_vol:
+          type: number
+        maker_share:
+          type: number
+          description: Share of the USD volume traded as maker
+        pnl_resolved:
+          type: number
+        usd_buy_resolved:
+          type: number
+        roi:
+          type: number
+          nullable: true
+          description: pnl_resolved / usd_buy_resolved
+        win_rate:
+          type: number
+          nullable: true
+          description: Share of resolved markets with positive PnL
+        top_category:
+          type: string
+          nullable: true
+        updown_share:
+          type: number
+          description: Share of the USD volume in crypto up/down markets
+        first_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_at:
+          type: string
+          format: date-time
+          nullable: true
+        archetype:
+          type: string
+          nullable: true
+          enum: [market_maker, hft_updown_bot, arbitrageur, insider_like, pro_trader, whale, updown_retail, category_specialist, active_retail, casual]
+          description: "research/traders' production rules, first match wins (inputs in details). insider_like is ex post — a label, never a signal."
+        skill_score:
+          type: number
+          nullable: true
+          description: "research/skill's t-score — the cluster-robust t-statistic of the wallet's ROI over its resolved markets outside crypto up/down (clusters = events; variance pooled by turnover stratum, floored by the fair-price variance); null under 20 clusters. details carries skill_units, skill_pct and research/signals' older signals_skill"
+        skill_tier:
+          type: string
+          nullable: true
+          enum: [top1, top, bot]
+          description: "Percentile of skill_score among the night's scored wallets: top1 ≥ 99th, top ≥ 95th (top1 ⊂ top), bot ≤ 5th; null in between"
+        skill_score_ud:
+          type: number
+          nullable: true
+          description: The same t-score over crypto up/down markets only (clusters = window end minute)
+        skill_tier_ud:
+          type: string
+          nullable: true
+          enum: [top1, top, bot]
+          description: "Percentile tier of skill_score_ud among up/down-scored wallets, same cuts"
+        informed_score:
+          type: number
+          nullable: true
+          description: "research/traders' informedness — the t-statistic across the wallet's markets outside crypto up/down of its mean +1h taker markout (how far the price moved its way within the hour after it took liquidity); null under 20 taker fills or 5 markets. Covers the folded history (fills over ~8 days old). Its top decile (details.informed_tier = informed) earned +154 bp on later taker flow, out of sample, gross of fees. details carries informed_markets, informed_fills and informed_pct"
+        informed_score_ud:
+          type: number
+          nullable: true
+          description: "The same inside crypto up/down (details: *_ud) — its top-decile edge is about the size of the taker fees there"
+        computed_at:
+          type: string
+          format: date-time
+        details:
+          type: object
+          description: Free-form score details — on the wallet profile only, not on leaderboard rows
+
+    WalletTrades:
+      type: object
+      properties:
+        address:
+          type: string
+        condition_id:
+          type: string
+          nullable: true
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        limit:
+          type: integer
+        trades:
+          type: array
+          items:
+            $ref: "#/components/schemas/Trade"
+        next_cursor:
+          type: string
+          nullable: true
+
+    Leaderboard:
+      type: object
+      properties:
+        ready:
+          type: boolean
+          description: Wallet stats have been computed at least once
+        metric:
+          type: string
+          enum: [pnl, roi, volume, skill_score, skill_score_ud, informed_score, informed_score_ud]
+        min_markets:
+          type: integer
+        category:
+          type: string
+          nullable: true
+        archetype:
+          type: string
+          nullable: true
+        tier:
+          type: string
+          nullable: true
+          enum: [top1, top, bot]
+        limit:
+          type: integer
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        wallets:
+          type: array
+          items:
+            $ref: "#/components/schemas/LeaderboardRow"
+
+    LeaderboardRow:
+      allOf:
+        - $ref: "#/components/schemas/LeaderboardRank"
+        - $ref: "#/components/schemas/WalletStats"
+
+    LeaderboardRank:
+      type: object
+      properties:
+        rank:
+          type: integer
+        address:
+          type: string
+
+    # ── Signals ───────────────────────────────────
+
+    CalibrationLive:
+      type: object
+      required: [window_minutes, fits, markets]
+      properties:
+        window_minutes: {type: integer}
+        fits: {type: integer, description: Number of fitted groups available}
+        markets:
+          type: array
+          items:
+            type: object
+            required: [condition_id, question, category, group, anchor, p_pit, p_adj, edge1, half_spread, fee, actionable, last_fill_at, fit]
+            properties:
+              condition_id: {type: string}
+              question: {type: string, nullable: true}
+              category: {type: string, nullable: true, description: null while the market is not categorized yet}
+              group: {type: string}
+              anchor: {type: string}
+              p_pit: {type: number}
+              p_adj: {type: number}
+              edge1: {type: number, description: "p_adj − p_pit; positive = token1 cheap"}
+              half_spread: {type: number}
+              fee: {type: number, description: "Taker fee per token of buying the cheap side at its ask — the on-chain fee rate measured for the market's category and price × the ask"}
+              actionable: {type: boolean, description: "|edge1| > half_spread + fee + 0.01 margin"}
+              last_fill_at: {type: string, format: date-time}
+              fit:
+                type: object
+                required: [a, b, n, source]
+                properties:
+                  a: {type: number}
+                  b: {type: number}
+                  n: {type: integer}
+                  source: {type: string}
+
+    EdgesList:
+      type: object
+      required: [studies]
+      properties:
+        studies:
+          type: array
+          items:
+            type: object
+            required: [study, title, summary_md, results, loaded_at]
+            properties:
+              study: {type: string}
+              title: {type: string}
+              summary_md: {type: string, description: The findings' Executive summary section (markdown)}
+              results: {type: integer, description: Number of result tables}
+              loaded_at: {type: string, format: date-time}
+
+    EdgesStudy:
+      type: object
+      required: [study, title, summary_md, findings_md, loaded_at, results]
+      properties:
+        study: {type: string}
+        title: {type: string}
+        summary_md: {type: string}
+        findings_md: {type: string, description: The whole FINDINGS.md (markdown)}
+        loaded_at: {type: string, format: date-time}
+        results:
+          type: array
+          items:
+            type: object
+            required: [name, columns, rows, truncated, file]
+            properties:
+              name: {type: string}
+              columns: {type: array, items: {type: string}}
+              rows: {type: integer}
+              truncated: {type: boolean}
+              file: {type: string, nullable: true}
+
+    EdgesResult:
+      type: object
+      required: [study, name, columns, rows, truncated, file, loaded_at]
+      properties:
+        study: {type: string}
+        name: {type: string}
+        columns: {type: array, items: {type: string}}
+        rows:
+          type: array
+          items:
+            type: array
+            items:
+              nullable: true
+              oneOf:
+                - type: number
+                - type: string
+        truncated: {type: boolean}
+        file: {type: string, nullable: true}
+        loaded_at: {type: string, format: date-time}
+
+    Signals:
+      type: object
+      properties:
+        ready:
+          type: boolean
+          description: The scanner table has been built at least once
+        computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        sort:
+          type: string
+          enum: [net_open, net_24h, holders, lean]
+        category:
+          type: string
+          nullable: true
+        min_holders:
+          type: integer
+        stale:
+          type: string
+          enum: [any, 1h, 24h]
+        limit:
+          type: integer
+        note:
+          type: string
+          description: The research verdict that goes with every reading
+        markets:
+          type: array
+          items:
+            $ref: "#/components/schemas/SignalMarket"
+
+    SignalMarket:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        question:
+          type: string
+          nullable: true
+          description: null for chain-discovered markets without text (crypto up/down)
+        slug:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        last_price1:
+          type: number
+          nullable: true
+        last_at:
+          type: string
+          format: date-time
+          nullable: true
+        stale_bucket:
+          $ref: "#/components/schemas/StaleBucket"
+        skilled:
+          $ref: "#/components/schemas/SignalSkilled"
+        bottom_net_24h:
+          type: number
+          description: Bottom-tier net USD flow toward token1, last 24 h
+        usd_all_24h:
+          type: number
+          description: All rows' USD volume in the last 24 h
+
+    SignalSkilled:
+      type: object
+      properties:
+        n_long:
+          type: integer
+        n_short:
+          type: integer
+        net_position_tokens:
+          type: number
+          description: Σ token1 position of the skilled holders
+        net_flow_open:
+          type: number
+          description: Their net USD flow toward token1 since the market opened
+        net_flow_24h:
+          type: number
+        taker_net_24h:
+          type: number
+          description: The skilled wallets' own taker fills only
+
+    StaleBucket:
+      type: string
+      nullable: true
+      enum: ["<=5m", "5m-1h", "1h-24h", ">24h"]
+      description: Age of the market's last fill — research/signals' freshness buckets
+
+    SmartMoney:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        domain:
+          type: string
+          enum: [main, ud]
+          description: "`ud` = crypto up/down (rated with the up/down skill tiers)"
+        tier_cuts:
+          type: object
+          description: The skill tiers' percentile cuts (top1 0.99, top 0.95, bot 0.05) of research/skill's t-score
+        price:
+          $ref: "#/components/schemas/SmartMoneyPrice"
+        note:
+          type: string
+        stats_computed_at:
+          type: string
+          format: date-time
+          nullable: true
+        ready:
+          type: boolean
+        holders:
+          type: integer
+          nullable: true
+          description: Wallets with a ledger row in the market
+        skilled:
+          allOf:
+            - $ref: "#/components/schemas/SmartMoneySkilled"
+          nullable: true
+        bottom:
+          allOf:
+            - $ref: "#/components/schemas/SmartMoneyBottom"
+          nullable: true
+        whales_24h:
+          type: number
+          nullable: true
+          description: Net USD flow toward token1 of taker fills ≥ $5k, last 24 h
+        new_wallets_24h:
+          type: number
+          nullable: true
+          description: Net flow of wallets younger than 7 days at their fill
+        taker_imbalance_24h:
+          type: number
+          nullable: true
+          description: Σ ±usd / Σ usd over taker fills, last 24 h
+        usd_all_24h:
+          type: number
+          nullable: true
+        top_holders:
+          type: array
+          items:
+            $ref: "#/components/schemas/SmartMoneyHolder"
+
+    SmartMoneyPrice:
+      type: object
+      properties:
+        last1:
+          type: number
+          nullable: true
+        last_at:
+          type: string
+          format: date-time
+          nullable: true
+        stale_bucket:
+          $ref: "#/components/schemas/StaleBucket"
+
+    SmartMoneySkilled:
+      type: object
+      properties:
+        n_long:
+          type: integer
+        n_short:
+          type: integer
+        net_position_tokens:
+          type: number
+        net_flow_open:
+          type: number
+        net_flow_24h:
+          type: number
+        net_flow_1h:
+          type: number
+        taker_net_24h:
+          type: number
+        imbalance_24h:
+          type: number
+          description: net_flow_24h / (all rows' 24 h USD volume + 100)
+        share_of_volume:
+          type: number
+          description: The skilled wallets' share of the market's all-time USD volume
+
+    SmartMoneyBottom:
+      type: object
+      properties:
+        n_long:
+          type: integer
+        n_short:
+          type: integer
+        net_position_tokens:
+          type: number
+        net_flow_open:
+          type: number
+        net_flow_24h:
+          type: number
+
+    SmartMoneyHolder:
+      type: object
+      properties:
+        address:
+          type: string
+        skill:
+          type: number
+        tier:
+          type: string
+          enum: [top1, top]
+        n_resolved:
+          type: integer
+        position_tokens:
+          type: number
+        net_flow_open:
+          type: number
+        last_trade:
+          type: string
+          format: date-time
+
+    # ── Auth ──────────────────────────────────────
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Matched trimmed and case-insensitively
+        password:
+          type: string
+          format: password
+
+    Me:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+        admin:
+          type: boolean
+          enum: [true]
+          description: Every account is an administrator — there are no other roles
+
+    LoggedOut:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+
+    # ── Control ───────────────────────────────────
+
+    ControlOverview:
+      type: object
+      properties:
+        time:
+          type: string
+          format: date-time
+        head_block:
+          type: integer
+          nullable: true
+          description: "The chain head as the live daemon last saw it: its safe head — the chain's finalized block, a few blocks (~5 s) behind the head — or, while the RPC names no finalized block, safe head + the confirmations it then stays behind; null before its first tick"
+        streams:
+          $ref: "#/components/schemas/ControlStreams"
+        jobs:
+          type: array
+          description: The job registry, in registry order
+          items:
+            $ref: "#/components/schemas/ControlJob"
+        daemons:
+          $ref: "#/components/schemas/ControlDaemons"
+        compression:
+          $ref: "#/components/schemas/CompressionPolicy"
+        candles:
+          $ref: "#/components/schemas/ControlCandles"
+        analytics:
+          $ref: "#/components/schemas/ControlAnalytics"
+        reconciliation:
+          type: array
+          description: The 10 newest reconciliation runs, newest first
+          items:
+            $ref: "#/components/schemas/ReconciliationRun"
+        database:
+          $ref: "#/components/schemas/ControlDatabase"
+        config:
+          $ref: "#/components/schemas/ControlConfig"
+
+    ControlStreams:
+      type: object
+      description: One entry per chain stream
+      properties:
+        fills:
+          $ref: "#/components/schemas/ControlStream"
+        discovery:
+          $ref: "#/components/schemas/ControlStream"
+
+    ControlStream:
+      type: object
+      properties:
+        live:
+          $ref: "#/components/schemas/ControlStreamLive"
+        backfill:
+          $ref: "#/components/schemas/ControlStreamBackfill"
+        paused:
+          $ref: "#/components/schemas/StreamPauses"
+
+    ControlStreamLive:
+      type: object
+      nullable: true
+      description: The stream's live tail (null when it has none)
+      properties:
+        next_block:
+          type: integer
+          description: The next block the tail will process
+        blocks_behind:
+          type: integer
+          nullable: true
+          description: Blocks between the tail and the live daemon's last safe head (never negative); null before its first heartbeat
+        rows:
+          type: integer
+          description: Rows the tail has written
+        last_error:
+          type: string
+          nullable: true
+          description: The last step's error; null once a step succeeded
+        updated_at:
+          type: string
+          format: date-time
+
+    ControlStreamBackfill:
+      type: object
+      properties:
+        blocks_done:
+          type: integer
+        blocks_total:
+          type: integer
+        percent:
+          type: number
+          nullable: true
+          description: Null while no backfill is planned
+        rows:
+          type: integer
+        segments:
+          $ref: "#/components/schemas/SegmentCounts"
+        workers:
+          type: integer
+          description: Running segments stepped within the last 5 minutes — the live backfill workers
+        errors:
+          type: array
+          description: The first 5 segments in error, by block
+          maxItems: 5
+          items:
+            $ref: "#/components/schemas/SegmentError"
+
+    SegmentCounts:
+      type: object
+      description: Backfill segments by status
+      properties:
+        pending:
+          type: integer
+        running:
+          type: integer
+        done:
+          type: integer
+        error:
+          type: integer
+
+    SegmentError:
+      type: object
+      properties:
+        start_block:
+          type: integer
+        next_block:
+          type: integer
+        error:
+          type: string
+          description: The segment's last error, cut at 300 characters
+
+    StreamPauses:
+      type: object
+      description: The stream's pause switches
+      properties:
+        live:
+          type: boolean
+          description: The live daemon skips this stream's tail
+        backfill:
+          type: boolean
+          description: The stream's backfill workers idle
+
+    ControlJob:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        schedule:
+          type: string
+          nullable: true
+          description: 5-field cron expression in local time (Europe/Vilnius); null = manual runs only
+          example: "*/5 * * * *"
+        params:
+          type: array
+          description: The parameters a manual run may pass
+          items:
+            type: string
+        enabled:
+          type: boolean
+          description: Cron runs happen (a disabled job's are recorded as skipped)
+        running:
+          type: boolean
+          description: A run of this job has status running
+        last_run:
+          nullable: true
+          description: The job's newest run (null if it never ran)
+          allOf:
+            - $ref: "#/components/schemas/JobRun"
+
+    JobRun:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        status:
+          type: string
+          enum: [requested, running, ok, failed, skipped]
+          description: requested = queued for the dispatcher; skipped = the job was disabled (cron runs) or already running; failed includes runs whose process died
+        trigger:
+          type: string
+          enum: [cron, manual]
+        args:
+          type: array
+          description: The extra command-line arguments of a manual run
+          items:
+            type: string
+          example: ["--since", "2026-05-01"]
+        requested_by:
+          type: string
+          nullable: true
+          description: The account that queued a manual run (null for cron runs)
+        requested_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        duration_s:
+          type: number
+          nullable: true
+          description: Seconds from start to finish, one decimal (null until finished)
+
+    JobRunDetail:
+      allOf:
+        - $ref: "#/components/schemas/JobRun"
+        - $ref: "#/components/schemas/JobRunOutput"
+
+    JobRunOutput:
+      type: object
+      properties:
+        output_tail:
+          type: string
+          description: The last 20 000 characters of the run's stdout + stderr (a failure ends with its traceback)
+
+    JobRunList:
+      type: object
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/JobRun"
+
+    ControlDaemons:
+      type: object
+      properties:
+        live:
+          $ref: "#/components/schemas/LiveDaemon"
+        backfill:
+          $ref: "#/components/schemas/BackfillDaemons"
+
+    LiveDaemon:
+      type: object
+      description: polyscanner-live (ingest_live --loop)
+      properties:
+        alive:
+          type: boolean
+          description: Its last tick is under 2 minutes old
+        last_tick_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    BackfillDaemons:
+      type: object
+      description: The backfill workers, per stream
+      properties:
+        fills:
+          $ref: "#/components/schemas/BackfillDaemon"
+        discovery:
+          $ref: "#/components/schemas/BackfillDaemon"
+
+    BackfillDaemon:
+      type: object
+      properties:
+        workers:
+          type: integer
+          description: The stream's live backfill workers (as in its backfill.workers)
+
+    ControlCandles:
+      type: object
+      properties:
+        materialized_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: The market_candles_1h watermark — buckets before it are materialized (null = nothing yet)
+
+    ControlAnalytics:
+      type: object
+      properties:
+        aggregates_ready:
+          type: boolean
+          description: The analytics aggregates are loaded and maintained live
+        bootstrap_progress:
+          type: array
+          description: The parts the latest bootstrap_analytics run has loaded — `wm<k>` per wallet × market partition, `markets`
+          items:
+            type: string
+          example: ["markets", "wm0", "wm1"]
+
+    ReconciliationRun:
+      type: object
+      description: One reconciliation run — the fields of Reconciliation
+      properties:
+        checked_at:
+          type: string
+          format: date-time
+        ok:
+          type: boolean
+        windows:
+          type: integer
+        events_chain:
+          type: integer
+        missing:
+          type: integer
+        extra:
+          type: integer
+        ledger_holes:
+          type: array
+          items: {}
+
+    ControlDatabase:
+      type: object
+      properties:
+        size_bytes:
+          type: integer
+        trades_estimate:
+          type: integer
+          description: TimescaleDB's approximate row count of the trades hypertable
+
+    ControlConfig:
+      type: object
+      description: The ingestion settings in effect (environment)
+      properties:
+        rpc_urls:
+          type: array
+          description: POLYGON_RPC_URLS, tried in rotation — user info, query values and key-like path segments masked as `***`
+          items:
+            type: string
+          example: ["https://polygon-mainnet.g.alchemy.com/v2/***", "https://polygon.drpc.org"]
+        chunk_size:
+          type: integer
+          description: SCANNER_CHUNK_SIZE — blocks per eth_getLogs step
+        confirmations:
+          type: integer
+          description: SCANNER_CONFIRMATIONS — blocks kept behind the head
+        discovery_enabled:
+          type: boolean
+          description: DISCOVERY_ENABLED — the on-chain market discovery stream runs
+
+    JobToggleRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+
+    JobToggle:
+      type: object
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+
+    JobRunRequest:
+      type: object
+      description: The job's declared parameters (its `params` in the overview) — any other key is a `400`
+      additionalProperties:
+        type: string
+      example:
+        since: "2026-05-01"
+        until: "2026-06-01"
+
+    JobRunQueued:
+      type: object
+      properties:
+        job_run_id:
+          type: integer
+          description: The queued run — poll GET /django/api/control/jobs/runs/{run_id}
+
+    StreamPauseRequest:
+      type: object
+      required: [target, paused]
+      properties:
+        target:
+          type: string
+          enum: [live, backfill]
+        paused:
+          type: boolean
+
+    StreamPause:
+      type: object
+      properties:
+        stream:
+          type: string
+          enum: [fills, discovery]
+        target:
+          type: string
+          enum: [live, backfill]
+        paused:
+          type: boolean
+
+    SegmentsRetryRequest:
+      type: object
+      required: [stream]
+      properties:
+        stream:
+          type: string
+          enum: [fills, discovery]
+
+    SegmentsRetry:
+      type: object
+      properties:
+        stream:
+          type: string
+          enum: [fills, discovery]
+        reset:
+          type: integer
+          description: How many segments went back to pending
+
+    CompressionRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+          description: true = schedule the policy job, false = pause it
+
+    CompressionState:
+      type: object
+      properties:
+        job_id:
+          type: integer
+        scheduled:
+          type: boolean
+
+    CandlesRefreshRequest:
+      type: object
+      required: [since]
+      properties:
+        since:
+          type: string
+          description: ISO-8601 date or date-time (naive = UTC)
+          example: "2026-05-01"
+        until:
+          type: string
+          nullable: true
+          description: ISO-8601 date or date-time after since; missing, null or empty = an hour ago
+          example: "2026-06-01"
+
+    AuditLog:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEntry"
+
+    AuditEntry:
+      type: object
+      properties:
+        at:
+          type: string
+          format: date-time
+        user:
+          type: string
+          description: The account's email — for a failed login, the email that was tried
+        action:
+          type: string
+          description: A control action (job_toggle, job_run, stream_pause, segments_retry, reconcile, compression, candles_refresh) or login, login_failed, logout
+          example: stream_pause
+        params:
+          type: object
+          description: The action's body plus its URL parameters ({} for logins)
+        ok:
+          type: boolean
+        detail:
+          type: string
+          nullable: true
+          description: Why it failed — the error message, "malformed body", or "wrong password" / "unknown account" for a failed login
+
+    # ── Up/Down ───────────────────────────────────
+
+    UpdownLive:
+      type: object
+      properties:
+        time:
+          type: string
+          format: date-time
+          description: The snapshot's time (shared for ≤ 1 s)
+        fills_through:
+          type: string
+          format: date-time
+          nullable: true
+          description: The newest ingested chain fill — market prices are no fresher than this
+        feed:
+          type: object
+          description: Keyed by Binance symbol (BTCUSDT … ZECUSDT, HYPEUSDT)
+          additionalProperties:
+            $ref: "#/components/schemas/UpdownFeed"
+        windows:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpdownLiveWindow"
+
+    UpdownFeed:
+      type: object
+      properties:
+        asset:
+          type: string
+        venue:
+          type: string
+          enum: [spot, perp]
+          description: "`perp` = HYPE, priced off the USD-M HYPEUSDT perpetual (Binance has no HYPE spot pair)"
+        last:
+          type: string
+          format: date-time
+          nullable: true
+          description: Open time of the newest stored 1 s bar
+        lag_s:
+          type: number
+          nullable: true
+          description: Seconds between that bar's close and now
+        stale:
+          type: boolean
+          description: lag_s above 10 s (or no data)
+        close:
+          type: number
+          nullable: true
+          description: S_t — the close of the last closed second
+
+    UpdownLiveWindow:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        asset:
+          type: string
+          enum: [BTC, ETH, SOL, XRP, DOGE, BNB, HYPE, ZEC]
+        horizon:
+          type: string
+          enum: [5m, 15m, 4h]
+        symbol:
+          type: string
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [upcoming, open]
+        t_rem:
+          type: number
+          description: Seconds until the end
+        s_open:
+          type: number
+          nullable: true
+          description: Mean of the 1 s closes of the three seconds before the open sample (start − 35 s for 5m, − 29 s for 15m, start for 4h) — for a V3 window of the 60 seconds ending 4 s before the start; null before it
+        s_t:
+          type: number
+          nullable: true
+        sigma:
+          type: number
+          nullable: true
+          description: σ per √second (rv1h for 5m, 60-min-half-life EWMA for 15m / 4h; a V3 window — rv1h for 5m / 15m, EWMA for 4h; from 1 m returns)
+        sigma_estimator:
+          type: string
+          enum: [rv1h, ewma]
+        k:
+          type: number
+        eps:
+          type: number
+          description: Tail floor ε of FV_cal
+        noise_bp:
+          type: number
+          description: s — the resolving feed's noise against Binance, bp
+        fv:
+          type: number
+          nullable: true
+          description: P(Up); 0.5 before the open sample; null when an input is missing (see flags)
+        fv_cal:
+          type: number
+          nullable: true
+        p_last:
+          type: number
+          nullable: true
+          description: p1 (Up price) of the market's last maker fill
+        p_last_at:
+          type: string
+          format: date-time
+          nullable: true
+        p_last_age_s:
+          type: number
+          nullable: true
+        gap:
+          type: number
+          nullable: true
+          description: fv_cal − p_last
+        flags:
+          type: array
+          items:
+            type: string
+            enum: [upcoming, stale_feed, no_open_price, no_sigma, ambiguous_start, no_fills, perp_feed]
+        method:
+          type: string
+          enum: [slug, v3_request, registry, outcome_match, slot_elimination]
+          description: >-
+            How the asset was identified; `v3_request` = a window of the 2026 contract generation, whose
+            request names the feed and the window itself
+        confidence:
+          type: number
+          description: The method's held-out accuracy; 0.4 for an ambiguous start
+        ambiguous:
+          type: boolean
+        creator:
+          type: string
+          nullable: true
+          description: The ERC-4337 account that prepared the market
+        p_blend:
+          type: number
+          nullable: true
+          description: |
+            The blend forecast P(Up) = σ(b0 + b_m·logit(p_last) + b_f·logit(fv_cal)) of the
+            adopted fit for this horizon × phase (research/crypto_updown §3). Refitted
+            nightly and served only while it beat both the market alone and the fair
+            value alone on held-out days (day-bootstrap CI vs the market below 0).
+            null without an adopted fit, before the window opens, or when p_last is
+            missing or more than 10 s old (the fit is trained on fresh prices only).
+        blend:
+          $ref: "#/components/schemas/UpdownBlendRef"
+
+    UpdownBlendRef:
+      type: object
+      nullable: true
+      description: The adopted blend fit behind p_blend (null when none applies to the window)
+      properties:
+        fitted_at:
+          type: string
+          format: date-time
+        n_train:
+          type: integer
+          description: Training rows (checkpoints with a fresh market price)
+        ll_blend:
+          type: number
+          description: The fit's held-out log-loss
+        ll_market:
+          type: number
+          description: The market price's log-loss on the same held-out rows
+
+    UpdownWindowSeries:
+      type: object
+      properties:
+        window:
+          $ref: "#/components/schemas/UpdownWindowInfo"
+        params:
+          $ref: "#/components/schemas/UpdownParams"
+        s_open:
+          type: number
+          nullable: true
+        step:
+          type: integer
+        fills:
+          type: integer
+          description: Maker fills inside the window
+        series:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpdownPoint"
+        outcome:
+          $ref: "#/components/schemas/UpdownOutcome"
+
+    UpdownWindowInfo:
+      type: object
+      properties:
+        condition_id:
+          type: string
+        asset:
+          type: string
+          nullable: true
+          description: null while the creator is unlabelled
+        horizon:
+          type: string
+          nullable: true
+          description: 5m, 15m, 1h, 4h or 1d; null until the creator's creation cadence is known
+        start:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            A point of the horizon's grid: 5m / 15m / 1h on the epoch; 4h on every fourth hour of the New York
+            day (00/04/…/20 UTC in summer, 01/05/…/21 UTC in winter); 1d at noon New York time
+        end:
+          type: string
+          format: date-time
+          nullable: true
+          description: start + the horizon; a 1d window runs noon to noon New York time (23 / 25 h across a DST switch)
+        method:
+          type: string
+          enum: [slug, v3_request, registry, outcome_match, slot_elimination, unknown, no_sender, no_preparation]
+        confidence:
+          type: number
+        ambiguous:
+          type: boolean
+        creator:
+          type: string
+          nullable: true
+        created_block:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+          description: Block time of the ConditionPreparation (~23 h 54 min before the start)
+
+    UpdownParams:
+      type: object
+      nullable: true
+      description: null when the window cannot be priced (asset or start unknown, or a 1h / 1d window — no fair value for those horizons)
+      properties:
+        symbol:
+          type: string
+        sigma:
+          type: string
+          enum: [rv1h, ewma]
+        k:
+          type: number
+        eps:
+          type: number
+        noise_bp:
+          type: number
+
+    UpdownPoint:
+      type: object
+      properties:
+        t:
+          type: string
+          format: date-time
+        t_rem:
+          type: integer
+        s:
+          type: number
+          nullable: true
+        sigma:
+          type: number
+          nullable: true
+        fv:
+          type: number
+          nullable: true
+        fv_cal:
+          type: number
+          nullable: true
+        p_last:
+          type: number
+          nullable: true
+        age_s:
+          type: integer
+          nullable: true
+        gap:
+          type: number
+          nullable: true
+
+    UpdownOutcome:
+      type: object
+      properties:
+        resolved:
+          type: boolean
+        winning_index:
+          type: integer
+          nullable: true
+          description: 0 = Up won, 1 = Down
+        up:
+          type: boolean
+          nullable: true
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+        proxy_up:
+          type: boolean
+          nullable: true
+          description: The Binance proxy of the outcome (P2, at the open / settle samples); null before the end or without data
+        proxy_move_bp:
+          type: number
+          nullable: true
+        agrees:
+          type: boolean
+          nullable: true
+
+    UpdownHealth:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        problems:
+          type: array
+          items:
+            type: string
+        time:
+          type: string
+          format: date-time
+        hours:
+          type: integer
+        coverage:
+          $ref: "#/components/schemas/UpdownCoverage"
+        unknown_creators:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpdownCreator"
+        lead:
+          type: object
+          properties:
+            median_s:
+              type: number
+              nullable: true
+            expected_s:
+              type: integer
+            drift_s:
+              type: number
+              nullable: true
+            windows:
+              type: integer
+        proxy_agreement:
+          type: object
+          description: >-
+            Keyed by horizon (5m, 15m, 1h, 4h — not 1d) — windows resolved in the last 6 h with feed data.
+            Only the big moves (Binance move ≥ 5 bp) alert: pooled below 96% with ≥ 50 of them, or any
+            asset below 85% with ≥ 15
+          additionalProperties:
+            type: object
+            properties:
+              windows: {type: integer}
+              agree: {type: integer}
+              share: {type: number, nullable: true}
+              big_windows: {type: integer}
+              big_agree: {type: integer}
+              big_share: {type: number, nullable: true}
+              worst_asset:
+                type: object
+                nullable: true
+                description: The lowest big-move share among the assets with ≥ 15 big moves
+                properties:
+                  asset: {type: string}
+                  windows: {type: integer}
+                  agree: {type: integer}
+                  share: {type: number}
+        resolution:
+          type: object
+          description: >-
+            Keyed by horizon — the windows that ended in the last `hours` (more than 15 min ago) and are
+            resolved on chain. `off` counts those resolved before their end or more than 30 min after it:
+            their window is wrong (any alerts — e.g. a daily boundary not following New York time)
+          additionalProperties:
+            type: object
+            properties:
+              windows: {type: integer}
+              off: {type: integer}
+        feed:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/UpdownFeed"
+        daemon:
+          type: object
+          properties:
+            alive:
+              type: boolean
+            last_beat_at:
+              type: string
+              format: date-time
+              nullable: true
+            connections:
+              type: object
+              nullable: true
+            rows_written:
+              type: integer
+              nullable: true
+            repairs:
+              type: integer
+              nullable: true
+        jobs:
+          type: object
+          description: Keyed by job name (identify_updown, learn_updown_accounts); null before the first run
+          additionalProperties:
+            type: object
+            nullable: true
+
+    UpdownCoverage:
+      type: object
+      properties:
+        markets:
+          type: integer
+          description: Up/down markets created in the window with a row (the old resolver's and the V3 ones)
+        registered:
+          type: integer
+          description: … identified by slug, registry or a learned label, or named by their own V3 request
+        registered_share:
+          type: number
+          nullable: true
+        by_method:
+          type: object
+          additionalProperties: {type: integer}
+        ambiguous:
+          type: integer
+        pending:
+          type: integer
+          description: Catalog resolver markets of the window's blocks still without a row
+        v3_unadopted:
+          type: array
+          description: |
+            V3 coin requests whose window opens within the last `hours` or later and that
+            got no row within 30 minutes of their creation — a coin without a reference
+            feed, or a length that is no horizon. Empty when all are placed.
+          items:
+            type: object
+            properties:
+              feed:
+                type: string
+                description: The price feed the request names
+              window_seconds:
+                type: integer
+              windows:
+                type: integer
+
+    UpdownCreator:
+      type: object
+      properties:
+        sender:
+          type: string
+        horizon:
+          type: string
+          nullable: true
+          description: From its creation cadence once it has ≥ 3 creations
+        first_seen_block:
+          type: integer
+          nullable: true
+        last_seen_block:
+          type: integer
+          nullable: true
+        markets:
+          type: integer
+        first_created_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_created_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    UpdownEfficiency:
+      type: object
+      properties:
+        days:
+          type: integer
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpdownEfficiencyRow"
+
+    UpdownEfficiencyRow:
+      type: object
+      properties:
+        day:
+          type: string
+          format: date
+        asset:
+          type: string
+        horizon:
+          type: string
+          enum: [5m, 15m, 4h]
+        windows:
+          type: integer
+        events:
+          type: integer
+          description: Fair-value jumps with a fresh market price (≤ 1 per 30 s per window)
+        absorbed_2:
+          type: number
+          nullable: true
+          description: Σ sign·(p(t+2 s) − p(t−3 s)) / Σ |ΔFV| over the events
+        absorbed_4:
+          type: number
+          nullable: true
+        absorbed_6:
+          type: number
+          nullable: true
+        absorbed_30:
+          type: number
+          nullable: true
+        pickoff_usd:
+          type: number
+          description: Taker cost bought in the jump direction 1–10 s after events
+        pickoff_pnl_per_usd:
+          type: number
+          nullable: true
+          description: Their realized PnL at resolution per $ of cost
+        taker_usd:
+          type: number
+          description: All taker cost of the windows
+        mispriced_share_05:
+          type: number
+          nullable: true
+          description: Share of taker cost executed ≥ 0.05 better than the same-second fair value
+        mispriced_share_20:
+          type: number
+          nullable: true
+        computed_at:
+          type: string
+          format: date-time
