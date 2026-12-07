@@ -1,0 +1,900 @@
+// ##########################################################
+//  [*] Polyscanner: the database model as DBML
+//
+//  Paste this file into https://dbdiagram.io (or any DBML
+//  tool) to see the diagram. Table names are the exact
+//  PostgreSQL names; columns follow their physical order,
+//  with the types PostgreSQL stores. Generated 2026-10-27
+//  from the Django models (in sync with their migrations)
+//  and the raw-SQL migrations (TimescaleDB hypertables and
+//  continuous aggregates). Lines are real foreign keys
+//  except the logical joins the Project note lists.
+//  Updated 2026-10-29 after the catalog cleanup (polyscanner
+//  migrations 0011-0013, analytics 0011-0012) and checked
+//  against the live database: every table and view, column
+//  order, type, NOT NULL, default, key, index and FK.
+// ##########################################################
+
+Project polyscanner {
+  database_type: 'PostgreSQL'
+  Note: '''
+# Polyscanner database
+PostgreSQL 18.6 + TimescaleDB 2.30.0 (image timescale/timescaledb:2.30.0-pg18), database `polyscanner`, schema `public`.
+
+Table names are the exact physical names. Columns are listed in their physical order with the types PostgreSQL stores; indexes carry their physical names (index notes give what DBML cannot say: DESC keys, INCLUDE columns, partial predicates, operator classes). Built from the Django models, which match the migration files (leaves: analytics 0018, ops 0004, polyscanner 0019, sessions 0001, updown 0011), and from the raw-SQL migrations (hypertables and continuous aggregates).
+
+**Lines**
+- Every line is a real FOREIGN KEY constraint, except the logical joins below. Django creates the constraints DEFERRABLE INITIALLY DEFERRED with no ON DELETE action; the cascade on delete happens in the Django ORM.
+- Logical joins: trades to its market, token and wallet (condition_id, token_id, address: the fact table keeps the text the chain gives), the hourly candles to their market, and analytics_walletstats to its wallet (rebuilt nightly by table swap, so it carries no FK). The database has no constraint for these, so an SQL export from dbdiagram would add FKs that do not exist.
+- Each line is written the way dbdiagram's SQL import writes a foreign key: the referenced key first, its end exactly one, or zero or one (`?`) when the referencing column is nullable; the referencing end zero or more (`?`), since no constraint gives a row its children. A one-to-one line (`-?`) is one whose referencing column is unique (here a primary key), and the foreign key is its right-hand end.
+- Wallets have their own table (polyscanner_wallet, one row per address): every analytics table references a wallet and a market by integer id, the hex text kept once in the catalog.
+
+**CHECK constraints** are listed in each table's checks block. A value the catalog does not know is NULL, never an empty string (the checks refuse those).
+
+**Not drawn**
+- the varchar_pattern_ops `_like` twin Django adds for every indexed varchar column
+- TimescaleDB internals: the `_timescaledb_*` schemas, chunk tables and the continuous aggregates' materialized hypertables
+- transient work tables: `walletstats_build.*` (nightly WalletStats rebuild, dropped after the swap)
+  '''
+}
+
+// ----------------------------------------------------------
+//  Polymarket catalog: events, markets, ERC-1155 tokens, resolutions (Django app polyscanner)
+// ----------------------------------------------------------
+
+Table polyscanner_event {
+  id                 bigint       [pk, increment]
+  polymarket_id      varchar(255) [unique, note: 'Gamma event id; NULL for a neg-risk group whose chain text names none']
+  slug               varchar(255) [unique, note: 'Gamma slug (catalog seed only)']
+  title              text         [note: 'NULL for a neg-risk group prepared before the scanned range, and for every V3 group (the chain has no words for the group)']
+  created_at         timestamptz  [not null]
+  updated_at         timestamptz  [not null]
+  neg_risk_market_id varchar(66)  [unique, note: 'the group id: a NegRisk group (markets found on chain, and seed events of neg-risk markets) or a V3 group, by its request id (0x02 + 16-byte key + question count + 13 zero bytes)']
+
+  checks {
+    `title <> ''` [name: 'event_title_not_empty']
+  }
+
+  Note: 'Django model polyscanner.Event. One event: a Gamma event of the markets.parquet seed (polymarket_id, slug, title), a neg-risk group found on chain (neg_risk_market_id; title and Gamma id from its MarketPrepared) or a group of questions of the 2026 contract generation (V3; untitled). A seed event of neg-risk markets carries its group id too, so new questions of an old group join it.'
+}
+
+Table polyscanner_market {
+  id            bigint       [pk, increment]
+  condition_id  varchar(66)  [not null, unique, note: 'CTF condition id; the natural key every other table joins on']
+  slug          varchar(255) [note: 'Gamma slug; NULL for markets found on chain']
+  question      text         [note: 'NULL where no text is known (the up/down resolver\'s markets, tape stubs)']
+  closed        boolean      [not null, note: 'trading has ended: true whenever resolved, and for old catalog markets closed without a resolution']
+  neg_risk      boolean      [not null]
+  created_at    timestamptz  [not null]
+  updated_at    timestamptz  [not null]
+  event_id      bigint       [note: 'the Gamma event or the neg-risk group; NULL for a market in neither']
+  created_block bigint       [note: 'ConditionPreparation block (chain discovery)']
+  description   text
+  gamma_id      varchar(32)  [note: 'Gamma market id; NULL when unknown']
+  oracle        varchar(42)  [note: 'oracle address (chain discovery); NULL when unknown']
+  question_id   varchar(66)  [note: 'oracle question id (chain discovery); NULL when unknown']
+  source        varchar(16)  [not null, note: 'gamma | chain | tape']
+
+  indexes {
+    event_id [name: 'polyscanner_market_event_id_02212906']
+    closed [name: 'polyscanner_market_closed_3f904cd0']
+    question [type: gin, name: 'market_question_trgm', note: 'opclass gin_trgm_ops']
+    created_block [name: 'updown_market_crypto_block', note: 'created_block DESC INCLUDE (condition_id); partial WHERE oracle = 0x58e1745bedda7312c4cddb72618923da1b90efde AND created_block IS NOT NULL (updown migration 0004)']
+  }
+
+  checks {
+    `source IN ('gamma', 'chain', 'tape')` [name: 'market_source_valid']
+    `slug <> '' AND question <> '' AND description <> '' AND question_id <> '' AND oracle <> '' AND gamma_id <> ''` [name: 'market_texts_not_empty']
+  }
+
+  Note: 'Django model polyscanner.Market. One tradable condition, keyed by condition_id. source = gamma (markets.parquet: slug, event, gamma_id, closed) or chain (on-chain discovery: question_id, oracle, created_block, question text from the oracle ancillary data, the event of a neg-risk question). A market known to both keeps its Gamma fields. The outcome names live on its polyscanner_markettoken rows. tape = a stub for a market the tape traded that neither holds (polyscanner 0014): only the condition id is known; discovery fills a stub wholly and makes it a chain row.'
+}
+
+Table polyscanner_markettoken {
+  id            bigint        [pk, increment]
+  token_id      numeric(78,0) [not null, unique, note: 'uint256 ERC-1155 position id']
+  outcome       varchar(255)  [not null]
+  outcome_index smallint      [not null, note: '0 = token1 (index set 1, usually Yes), 1 = token2']
+  market_id     bigint        [not null]
+
+  indexes {
+    (market_id, outcome_index) [unique, name: 'markettoken_market_outcome_uniq', note: 'one token per outcome; also serves the market FK']
+  }
+
+  Note: 'Django model polyscanner.MarketToken. ERC-1155 position id to market + outcome: the join between chain rows (token_id) and the catalog; the outcome labels are the market\'s outcome names.'
+}
+
+Table polyscanner_tokenalias {
+  token_id      numeric(78,0) [pk, note: 'uint256: a V3 position id']
+  outcome_index smallint      [not null, note: '0 = token1, 1 = token2']
+  market_id     bigint        [not null]
+
+  indexes {
+    market_id [name: 'polyscanner_tokenalias_market_id_f73a3bb4']
+  }
+
+  checks {
+    `outcome_index IN (0, 1)` [name: 'tokenalias_outcome_valid']
+  }
+
+  Note: 'Django model polyscanner.TokenAlias. A second token id of a market\'s outcome: the V3 positions of a CTF market that was moved over to the 2026 contract generation (MigrationConditionRegistered). The market\'s own tokens stay its polyscanner_markettoken rows; a fill on either id is a fill of that market, so attribution reads both tables.'
+}
+
+Table polyscanner_v3condition {
+  id                bigint         [pk, increment]
+  condition_id      varchar(66)    [not null, unique, note: 'the V3 condition id as an event topic carries it, by kind: 0x01 + 16-byte key + 15 zero bytes (a binary market), 0x02 + key + question count + 10 zero bytes + question index + a zero byte (a question of a group), 0x03 + key + 15 zero bytes (a parlay)']
+  reporter          varchar(42)    [note: 'who answers it (the question reporter or the price reporter); set by the request, or the text, that made the condition in V3. NULL for a parlay: nobody answers it']
+  created_block     bigint
+  created_at        timestamptz
+  ctf_condition_id  varchar(66)    [unique, note: 'set when this is a CTF condition moved over: the market is the one with THIS condition id']
+  feed              varchar(32)    [note: 'price markets: the feed, e.g. BTC_USD_TWAP_60']
+  window_seconds    integer        [note: 'price markets: the window length']
+  window_start      timestamptz    [note: 'price markets: when the window opens']
+  open_price        numeric(38,18) [note: 'the feed at window_start, as the price reporter resolved with it']
+  close_price       numeric(38,18) [note: 'the feed at window_start + window_seconds']
+  payout_numerators jsonb          [note: 'the reported payout vector reduced, outcome order, e.g. [1, 0]']
+  resolved_block    bigint
+  resolved_at       timestamptz
+  updated_at        timestamptz    [not null]
+  legs              jsonb          [note: 'a parlay: the positions it is made of, as decimal token ids in the chain order (binary and group positions)']
+
+  indexes {
+    (feed, window_start) [name: 'v3condition_feed_start_idx', note: 'partial WHERE feed IS NOT NULL: the windows of a feed in time order']
+  }
+
+  checks {
+    `condition_id ~ '^0x(01[0-9a-f]{32}0{28}|02[0-9a-f]{36}0{20}[0-9a-f]{4}|03[0-9a-f]{32}0{28})00$'` [name: 'v3condition_kind_valid']
+    `legs IS NULL OR condition_id LIKE '0x03%'` [name: 'v3condition_legs_parlay']
+    `(feed IS NULL AND window_seconds IS NULL AND window_start IS NULL) OR (feed IS NOT NULL AND window_seconds > 0 AND window_start IS NOT NULL)` [name: 'v3condition_window_whole']
+  }
+
+  Note: 'Django model polyscanner.V3Condition. What the chain has said about one condition of the 2026 contract generation (V3), kept fact by fact because its events arrive in different blocks and the backfill reads them in any order; the catalog is written from the row. A condition made in V3 (reporter set: a binary market or a question of a group) is the polyscanner_market with the same condition_id; a CTF condition moved over (ctf_condition_id set: a binary one or a neg-risk question) keeps its CTF market and gets polyscanner_tokenalias rows; a parlay (legs set) has no market yet. No FK: the market row may come after this one.'
+}
+
+Table polyscanner_marketresolution {
+  market_id         bigint      [pk, note: 'PK and FK to polyscanner_market.id (one-to-one)']
+  payout_numerators jsonb       [not null, note: 'CTF payout vector, e.g. [1, 0] = token1 won']
+  winning_index     smallint    [note: 'NULL for split payouts (50/50 cancellations)']
+  resolved_block    bigint
+  resolved_at       timestamptz
+  source            varchar(16) [not null, note: 'chain | catalog']
+  updated_at        timestamptz [not null]
+
+  indexes {
+    resolved_at [name: 'polyscanner_marketresolution_resolved_at_bf319182']
+  }
+
+  checks {
+    `source IN ('chain', 'catalog')` [name: 'marketresolution_source_valid']
+  }
+
+  Note: 'Django model polyscanner.MarketResolution. How a market paid out; one-to-one with polyscanner_market (the PK is the FK). source = chain (ConditionResolution event, authoritative) or catalog (exact 0/1 outcome_prices, no resolution time).'
+}
+Table polyscanner_wallet {
+  id      bigint      [pk, increment]
+  address varchar(42) [not null, unique, note: 'lowercase 0x + 40 hex']
+
+  checks {
+    `address ~ '^0x[0-9a-f]{40}$'` [name: 'wallet_address_valid']
+  }
+
+  Note: 'Django model polyscanner.Wallet. One address seen in a fill (its order signer, or the event\'s taker — the exchange contracts among those) under the integer id trades and every analytics table reference; registered by the fills writer in the transaction of its first fill, never deleted. The unique address is a constraint (wallet_address_key), so it has no pattern-ops twin.'
+}
+
+// ----------------------------------------------------------
+//  The fills hypertable and its hourly candles (TimescaleDB, raw-SQL DDL)
+// ----------------------------------------------------------
+
+Table trades {
+  time            timestamptz        [not null, note: 'hypertable time dimension (block time)']
+  block_number    bigint             [not null]
+  tx              bytea              [not null, note: 'the transaction hash, its 32 bytes']
+  log_index       integer            [not null]
+  wallet_id       bigint             [not null, note: 'order signer (the wallet)']
+  role            text               [not null, note: 'maker | taker (taker = the event taker is the exchange)']
+  direction       text               [not null, note: 'BUY | SELL, the signer\'s side']
+  usd_micro       bigint             [note: 'USD amount in micro-units (10^-6)']
+  token_micro     bigint             [note: 'token amount in micro-units (10^-6)']
+  price           "double precision" [note: 'chain rows: usd / token; tape rows: the tape\'s own rounded price']
+  condition_id    text               [note: 'attribution (chain rows: from token_id via polyscanner_markettoken); NULL until attributed (attribute_pending)']
+  nonusdc_side    text               [note: 'token1 | token2']
+  token_id        numeric(78,0)      [note: 'uint256 ERC-1155 position id (chain rows)']
+  counterparty_id bigint             [note: 'the event\'s taker (chain rows): a wallet, or the exchange contract itself on taker rows']
+  fee_micro       bigint             [note: 'fee from the OrderFilled event in micro-units (chain rows)']
+  exchange        smallint           [note: 'exchange contract code (ingest/contracts.py)']
+  source          smallint           [note: 'NULL = parquet tape, 1 = decoded from chain']
+  tx_hash         text               [note: 'generated, virtual: encode(tx, hex) — 64 hex digits without 0x']
+  usd_amount      "double precision" [note: 'generated, virtual: usd_micro / 10^6']
+  token_amount    "double precision" [note: 'generated, virtual: token_micro / 10^6']
+  fee             "double precision" [note: 'generated, virtual: fee_micro / 10^6']
+
+  indexes {
+    time [name: 'trades_time_idx', note: 'time DESC; the hypertable default index']
+    (condition_id, time) [name: 'trades_condition_time_idx', note: 'time DESC; partial WHERE condition_id IS NOT NULL; uncompressed chunks only']
+    token_id [name: 'trades_unattributed_idx', note: 'partial WHERE condition_id IS NULL: the fills attribute_pending patches']
+  }
+
+  Note: 'TimescaleDB hypertable on time, 7-day chunks (Django model polyscanner.Trade, managed=False; DDL in polyscanner migration 0020, named trades by 0021). ONE row per OrderFilled event; a match is k maker rows + 1 taker row. Stored compactly since November 2026: the hash as bytes, the signer and the counterparty as polyscanner_wallet ids, the amounts as integer micro-units; the four virtual columns give the hash and the amounts back under the names and with the values of the text and float columns they replaced. Columnstore: no segmentby, orderby (condition_id, time), bloom(wallet_id) and bloom(token_id); the compression policy compresses chunks older than 7 days, every 12 h. No primary key and no unique index: exactly-once comes from the loaders committing rows together with their ledger (polyscanner_scansegment; the tape rows were loaded once, in September 2026, by an importer removed with its source files). source NULL = the parquet tape (before the V2 cutover, amounts rounded to 2 dp), 1 = decoded from chain (exact amounts + token_id, counterparty, fee, exchange).'
+}
+
+Table market_candles_1h {
+  bucket       timestamptz        [note: 'time_bucket(1 hour, time)']
+  condition_id text
+  open1        "double precision" [note: 'token1-equivalent prices']
+  high1        "double precision"
+  low1         "double precision"
+  close1       "double precision"
+  vwap1        "double precision" [note: 'token1-equivalent VWAP']
+  volume_usd   "double precision" [note: 'sum(usd_amount) of the maker fills']
+  n_fills      bigint             [note: 'count of maker fills']
+
+  Note: 'TimescaleDB continuous aggregate (materialized view, real-time) over the attributed maker fills of trades (role = maker, condition_id set; analytics migrations 0002 and 0019): one row per (condition_id, hour), token1-equivalent OHLC, VWAP, USD volume, fill count. The policy refreshes the last 3 days up to 1 h ago, every 15 minutes.'
+}
+
+// ----------------------------------------------------------
+//  Chain ingestion ledgers, checks and switches (Django app polyscanner)
+// ----------------------------------------------------------
+
+Table polyscanner_scansegment {
+  id           bigint      [pk, increment]
+  stream       varchar(16) [not null, note: 'fills | discovery | fills_v3 | discovery_v3 (the last two: backfill ranges only)']
+  start_block  bigint      [not null]
+  end_block    bigint      [note: 'NULL = the live tail']
+  next_block   bigint      [not null, note: 'cursor; advances in the same transaction as the rows written']
+  status       varchar(12) [not null, note: 'pending | running | done | error']
+  rows_written bigint      [not null]
+  worker       varchar(64) [not null]
+  last_error   text        [not null]
+  error_count  integer     [not null]
+  updated_at   timestamptz [not null]
+
+  indexes {
+    status [name: 'polyscanner_scansegment_status_c7951d01']
+    (stream, start_block) [unique]
+  }
+
+  Note: 'Django model polyscanner.ScanSegment. One resumable block range of one chain stream (fills: OrderFilled events to trades; discovery: CTF + oracle events to the catalog). Backfill segments are fixed ranges claimed with FOR UPDATE SKIP LOCKED; the live tail is the one row per stream with end_block NULL. next_block advances in the same transaction as the rows written.'
+}
+
+
+Table polyscanner_ingestioncheck {
+  id           bigint      [pk, increment]
+  checked_at   timestamptz [not null]
+  windows      integer     [not null]
+  events_chain integer     [not null]
+  missing      integer     [not null, note: 'chain events missing from trades']
+  extra        integer     [not null, note: 'rows in trades the chain does not have']
+  ledger_holes jsonb       [not null, note: 'holes found in the segment ledger']
+  ok           boolean     [not null]
+  details      jsonb       [not null]
+
+  indexes {
+    checked_at [name: 'polyscanner_ingestioncheck_checked_at_6e7fd00b']
+  }
+
+  Note: 'Django model polyscanner.IngestionCheck. One reconciliation run: random covered block windows re-fetched from the RPC and compared event by event with trades. The newest row is what the health API reports.'
+}
+
+Table polyscanner_systemstate {
+  name                  varchar(64)  [pk, note: 'pause.live.<stream> | pause.backfill.<stream> | heartbeat.<daemon>']
+  enabled               boolean      [not null]
+  value                 text         [not null, note: 'heartbeat JSON (latest tick)']
+  updated_at            timestamptz  [not null]
+  updated_by            varchar(254) [not null, note: 'e-mail of the ops_systemuser who flipped it, as recorded then (empty outside the GUI)']
+  updated_by_account_id bigint       [note: 'that account (SET NULL when the account is deleted)']
+
+  indexes {
+    updated_by_account_id [name: 'polyscanner_systemstate_updated_by_account_id_879ec25a']
+  }
+
+  Note: 'Django model polyscanner.SystemState. Named switches and heartbeats of the ingestion processes, written by the control API and the daemons.'
+}
+
+// ----------------------------------------------------------
+//  Derived per-wallet / per-market aggregates (Django app analytics)
+// ----------------------------------------------------------
+
+Table analytics_walletmarket {
+  wallet_id   bigint             [not null]
+  market_id   bigint             [not null]
+  n_trades    integer            [not null]
+  n_maker     integer            [not null]
+  usd_vol     "double precision" [note: 'generated, stored: usd_buy + usd_sell']
+  usd_maker   "double precision" [not null]
+  usd_buy     "double precision" [not null]
+  usd_sell    "double precision" [not null]
+  cash        "double precision" [not null, note: 'net USD cash flow, net of the chain fees']
+  tok1        "double precision" [not null, note: 'net token1-equivalent position']
+  usd_long1   "double precision" [not null]
+  usd_short1  "double precision" [not null]
+  tok_long1   "double precision" [not null]
+  tok_short1  "double precision" [not null]
+  ptok_long1  "double precision" [not null]
+  ptok_short1 "double precision" [not null]
+  first_at    timestamptz        [not null]
+  last_at     timestamptz        [not null]
+
+  indexes {
+    (wallet_id, market_id) [pk]
+    (market_id, tok1) [name: 'wm_market_tok1_idx', note: 'a market\'s holders by position; also serves the market FK']
+  }
+
+  Note: 'Django model analytics.WalletMarket. The per-(wallet, market) ledger: activity, cash flow, PnL legs, keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018. Maintained exactly-once by the ingestion hook (analytics/deltas.py) inside every fills transaction, which registers a new wallet first. *_long1 / *_short1 split by token1-equivalent direction; ptok / tok are the sums behind the entry VWAPs.'
+}
+
+Table analytics_walletstats {
+  wallet_id         bigint             [pk, note: 'the wallet; no FK constraint (the nightly swap would lock polyscanner_wallet)']
+  n_markets         integer            [not null]
+  n_resolved        integer            [not null]
+  n_trades          bigint             [not null]
+  usd_vol           "double precision" [not null]
+  maker_share       "double precision" [not null]
+  pnl_resolved      "double precision" [not null]
+  usd_buy_resolved  "double precision" [not null]
+  roi               "double precision"
+  win_rate          "double precision"
+  top_category      varchar(20)        [note: 'the category most of its markets are in; NULL when the uncategorized win']
+  updown_share      "double precision" [not null]
+  first_at          timestamptz
+  last_at           timestamptz
+  archetype         varchar(32)        [not null, note: 'research/traders rule cascade (market_maker ... casual)']
+  skill_score       "double precision" [note: 'ROI t-score outside crypto up/down; NULL under 20 clusters']
+  skill_tier        varchar(8)         [note: 'top1 | top | bot; NULL for the rest and the unscored']
+  skill_score_ud    "double precision" [note: 'ROI t-score inside crypto up/down']
+  skill_tier_ud     varchar(8)         [note: 'top1 | top | bot; NULL for the rest and the unscored']
+  informed_score    "double precision" [note: 'markout t-score outside crypto up/down']
+  informed_score_ud "double precision" [note: 'markout t-score inside crypto up/down']
+  details           jsonb              [not null, note: 'archetype inputs and other features']
+  updated_at        timestamptz        [not null]
+
+  indexes {
+    last_at [name: 'analytics_walletstats_last_at_1af920ef']
+    archetype [name: 'analytics_walletstats_archetype_d84fbc84']
+    skill_score [name: 'analytics_walletstats_skill_score_ea5bbcaa']
+    skill_tier [name: 'analytics_walletstats_skill_tier_ee365124']
+    skill_score_ud [name: 'analytics_walletstats_skill_score_ud_1d45c45c']
+    informed_score [name: 'analytics_walletstats_informed_score_f3d8ddb8']
+    informed_score_ud [name: 'analytics_walletstats_informed_score_ud_040e4454']
+    pnl_resolved [name: 'ws_pnl_idx']
+    roi [name: 'ws_roi_idx']
+    usd_vol [name: 'ws_vol_idx']
+  }
+
+  checks {
+    `skill_tier IN ('top1', 'top', 'bot')` [name: 'walletstats_skill_tier_valid']
+    `skill_tier_ud IN ('top1', 'top', 'bot')` [name: 'walletstats_skill_tier_ud_valid']
+    `top_category IN ('sports', 'politics', 'crypto_other', 'economics', 'weather', 'culture', 'other', 'crypto_updown')` [name: 'walletstats_top_category_valid']
+  }
+
+  Note: 'Django model analytics.WalletStats. One row per wallet, rebuilt nightly from analytics_walletmarket by table swap (LIKE ... INCLUDING ALL keeps the checks), keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018. pnl / roi / win_rate cover resolved markets only; activity covers all.'
+}
+
+Table analytics_marketstats {
+  market_id   bigint             [pk, note: 'PK and FK to polyscanner_market.id (one-to-one)']
+  category    varchar(20)        [note: 'rules in analytics/categories.py; NULL until categorize_markets reaches the market']
+  n_fills     integer            [not null, note: 'maker rows']
+  n_rows      integer            [not null, note: 'all rows (maker + taker)']
+  volume_usd  "double precision" [not null, note: 'maker-fill volume']
+  first_at    timestamptz        [not null]
+  last_at     timestamptz        [not null]
+  last_price1 "double precision" [note: 'token1-equivalent price of the latest maker fill']
+  updated_at  timestamptz        [not null]
+
+  indexes {
+    last_at [name: 'analytics_marketstats_last_at_18e585a7']
+    volume_usd [name: 'ms_volume_idx', note: 'volume_usd DESC']
+    (category, volume_usd) [name: 'ms_category_volume_idx', note: 'volume_usd DESC']
+    market_id [name: 'ms_uncategorized_idx', note: 'partial WHERE category IS NULL: the markets categorize_markets has yet to reach']
+  }
+
+  checks {
+    `category IN ('sports', 'politics', 'crypto_other', 'economics', 'weather', 'culture', 'other', 'crypto_updown')` [name: 'marketstats_category_valid']
+  }
+
+  Note: 'Django model analytics.MarketStats. Per-market trading summary, maintained by the same hook as analytics_walletmarket, keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018. Market volume counts maker rows only.'
+}
+
+Table analytics_marketsignal {
+  market_id      bigint             [pk, note: 'PK and FK to polyscanner_market.id (one-to-one)']
+  n_long         integer            [not null, note: 'skilled holders long token1 (|position| > 1 token)']
+  n_short        integer            [not null, note: 'skilled holders short token1']
+  net_tokens     "double precision" [not null]
+  net_usd_open   "double precision" [not null]
+  net_usd_24h    "double precision" [not null]
+  taker_usd_24h  "double precision" [not null]
+  bottom_usd_24h "double precision" [not null]
+  usd_all_24h    "double precision" [not null]
+  last_price1    "double precision"
+  last_at        timestamptz
+  computed_at    timestamptz        [not null, note: 'hourly rebuild']
+
+  Note: 'Django model analytics.MarketSignal. The smart-money scanner, rebuilt hourly: for every live, unresolved market, where the skilled wallets stand and the last 24 h of flow. Its category is analytics_marketstats\'. Keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018.'
+}
+
+Table analytics_walletmarkout {
+  market_id bigint             [not null]
+  wallet_id bigint             [not null]
+  n         integer            [not null, note: 'taker fills']
+  mo_sum    "double precision" [not null, note: 'sum of +1 h markouts (token1-equivalent price points)']
+
+  indexes {
+    (market_id, wallet_id) [pk, note: 'the market leads: the collapse deletes by market']
+  }
+
+  Note: 'Django model analytics.WalletMarkout. Informedness per wallet x market still OPEN: taker fills and the sum of their +1 h markouts, keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018. Collapses into analytics_walletinformed once the market resolves.'
+}
+
+Table analytics_walletinformed {
+  wallet_id bigint             [not null]
+  updown    boolean            [not null, note: 'true = crypto up/down universe']
+  markets   integer            [not null]
+  fills     bigint             [not null]
+  sx        "double precision" [not null, note: 'sum of per-market mean markouts']
+  sxx       "double precision" [not null, note: 'sum of their squares']
+
+  indexes {
+    (wallet_id, updown) [pk]
+  }
+
+  Note: 'Django model analytics.WalletInformed. A wallet\'s closed markets folded into the moments of the informed t-statistic, per universe (updown = crypto up/down or everything else), keyed by the catalog\'s ids since analytics 0015, its columns in the declared order since analytics 0018.'
+}
+
+Table analytics_markoutchunk {
+  range_start timestamptz [pk, note: 'start of the folded trades chunk (a week)']
+  range_end   timestamptz [not null]
+  fills       bigint      [not null]
+  folded_at   timestamptz [not null]
+
+  Note: 'Django model analytics.MarkoutChunk. One trades chunk (a week) folded into analytics_walletmarkout, written in the same transaction as its fold.'
+}
+
+Table analytics_analyticsstate {
+  name       varchar(64) [pk, note: 'aggregates_ready (the hook gate) | bootstrap_progress (bootstrap_analytics checkpoint)']
+  enabled    boolean     [not null]
+  value      text        [not null]
+  updated_at timestamptz [not null]
+
+  Note: 'Django model analytics.AnalyticsState. Named flags shared by the ingestion hook and the batch jobs (aggregates_ready is taken FOR SHARE by every hook call).'
+}
+
+// ----------------------------------------------------------
+//  Research results and fitted parameters (Django app analytics)
+// ----------------------------------------------------------
+
+Table analytics_researchstudy {
+  study       varchar(32)  [pk, note: 'research/<study> directory name']
+  title       varchar(255) [not null]
+  summary_md  text         [not null]
+  findings_md text         [not null]
+  loaded_at   timestamptz  [not null]
+
+  Note: 'Django model analytics.ResearchStudy. One research study (research/<study>/) loaded by load_research: FINDINGS.md verbatim and its executive summary.'
+}
+
+Table analytics_researchresult {
+  id        bigint       [pk, increment]
+  name      varchar(128) [not null, note: 'results/<name>.csv']
+  columns   jsonb        [not null]
+  rows      jsonb        [not null]
+  meta      jsonb        [not null]
+  loaded_at timestamptz  [not null]
+  study_id  varchar(32)  [not null]
+
+  indexes {
+    study_id [name: 'analytics_researchresult_study_id_c97b2be9']
+    (study_id, name) [unique]
+  }
+
+  Note: 'Django model analytics.ResearchResult. One results/*.csv table of a study: column names and rows as JSON.'
+}
+
+Table analytics_calibrationfit {
+  id        bigint             [pk, increment]
+  grp       varchar(32)        [not null, note: 'market group: a category or updown_<horizon>']
+  anchor    varchar(16)        [not null, note: 'price anchor: E24h, or W10 for up/down windows']
+  a         "double precision" [not null]
+  a_lo      "double precision"
+  a_hi      "double precision"
+  b         "double precision" [not null]
+  b_lo      "double precision"
+  b_hi      "double precision"
+  n         integer            [not null]
+  source    varchar(16)        [not null]
+  fitted_at timestamptz        [not null]
+
+  indexes {
+    (grp, anchor) [unique]
+  }
+
+  Note: 'Django model analytics.CalibrationFit. One logistic recalibration of the market price for a market group at an anchor: logit P(win1) = a + b * logit(p), with 95% CIs.'
+}
+
+Table analytics_feerate {
+  id         bigint             [pk, increment]
+  grp        varchar(20)        [not null, note: 'category, or all']
+  direction  varchar(4)         [not null, note: 'BUY | SELL']
+  price_bin  smallint           [not null, note: 'price decile 0-9 of the traded token']
+  rate       "double precision" [not null, note: 'fee per $ of notional']
+  n          integer            [not null]
+  updated_at timestamptz        [not null]
+
+  indexes {
+    (grp, direction, price_bin) [unique]
+  }
+
+  Note: 'Django model analytics.FeeRate. The taker fee measured on chain per $ of notional, per category x direction x price decile over the trailing week.'
+}
+
+// ----------------------------------------------------------
+//  Crypto up/down windows, fair-value fits and Binance reference prices (Django app updown + raw SQL)
+// ----------------------------------------------------------
+
+Table updown_account {
+  sender           varchar(42)        [pk, note: 'ERC-4337 smart account (userOp sender)']
+  asset            varchar(16)        [note: 'NULL while not labelled']
+  horizon          varchar(8)         [note: '5m | 15m | 1h | 4h | 1d; NULL until the creation cadence shows it']
+  source           varchar(24)        [not null, note: 'research_slugs | research_outcomes | learned | unknown']
+  margin_nats      "double precision" [note: 'label evidence: log-likelihood margin over the runner-up']
+  windows          integer
+  first_seen_block bigint
+  last_seen_block  bigint
+  updated_at       timestamptz        [not null]
+
+  checks {
+    `source IN ('research_slugs', 'research_outcomes', 'learned', 'unknown')` [name: 'updown_account_source_valid']
+    `horizon IS NULL OR horizon IN ('5m', '15m', '1h', '4h', '1d')` [name: 'updown_account_horizon_valid']
+  }
+
+  Note: 'Django model updown.UpdownAccount. Registry of the ERC-4337 smart accounts (userOp senders) that create the crypto up/down markets, one per (asset, horizon) series.'
+}
+
+Table updown_window {
+  condition_id      varchar(66)        [pk, note: '= polyscanner_market.condition_id']
+  asset             varchar(16)
+  horizon           varchar(8)         [note: '5m | 15m | 1h | 4h | 1d; NULL while the creator\'s horizon is unknown']
+  start             timestamptz        [note: 'UTC window start; NULL while the horizon is unknown. The 4h and 1d grids follow New York time']
+  end               timestamptz        [note: 'start + horizon; a daily window ends at the next noon New York time (23 or 25 h across a DST switch)']
+  method            varchar(24)        [not null, note: 'slug | registry | outcome_match | slot_elimination | unknown | no_sender | no_preparation']
+  confidence        "double precision" [not null, note: '0.4 when ambiguous']
+  ambiguous         boolean            [not null]
+  creator           varchar(42)        [note: '= updown_account.sender']
+  created_block     bigint             [not null]
+  created_ts        timestamptz        [not null, note: 'preparation block timestamp']
+  created_log_index integer            [not null]
+  updated_at        timestamptz        [not null]
+  settled           boolean            [not null, default: false, note: 'start re-derived from the chain resolution time']
+
+  indexes {
+    (creator, created_ts) [name: 'updown_window_creator_ts']
+    start [name: 'updown_window_start']
+    created_ts [name: 'updown_window_created_ts']
+  }
+
+  checks {
+    `horizon IS NULL OR horizon IN ('5m', '15m', '1h', '4h', '1d')` [name: 'updown_window_horizon_valid']
+    `method IN ('slug', 'v3_request', 'registry', 'outcome_match', 'slot_elimination', 'unknown', 'no_sender', 'no_preparation')` [name: 'updown_window_method_valid']
+  }
+
+  Note: 'Django model updown.UpdownWindow. One crypto-resolver market (one-to-one with polyscanner_market): asset, horizon, the UTC window [start, end), how it was identified and how sure that is.'
+}
+
+Table updown_checkpoint {
+  id           bigint             [pk, increment]
+  condition_id varchar(66)        [not null]
+  f            "double precision" [not null, note: 'fraction of the window: 0.1 ... 0.9, 0.95, 0.99']
+  phase        varchar(8)         [not null, note: 'early | mid | late']
+  tau          timestamptz        [not null]
+  up           boolean            [not null, note: 'outcome']
+  fv_cal       "double precision" [note: 'calibrated fair value at that second']
+  p_mkt        "double precision" [note: 'p1 of the last maker fill, if fresh']
+  age_s        integer
+  fv_version   varchar(16)        [not null]
+  built_at     timestamptz        [not null]
+
+  indexes {
+    (condition_id, f) [unique, name: 'updown_checkpoint_cid_f']
+  }
+
+  checks {
+    `phase IN ('early', 'mid', 'late')` [name: 'updown_checkpoint_phase_valid']
+  }
+
+  Note: 'Django model updown.UpdownCheckpoint. The blend panel: one research checkpoint f of one resolved, unflagged window: outcome, fair value FV_cal at that second, market price p_mkt. Its asset, horizon and start are the window\'s.'
+}
+
+Table updown_blend {
+  id          bigint             [pk, increment]
+  horizon     varchar(8)         [not null, note: 'the priced horizons: 5m | 15m | 4h']
+  phase       varchar(8)         [not null, note: 'early | mid | late | all']
+  b0          "double precision" [note: 'logit(P) = b0 + b_m * logit(p_mkt) + b_f * logit(FV_cal)']
+  b_m         "double precision"
+  b_f         "double precision"
+  n_train     integer            [not null]
+  n_test      integer            [not null]
+  days_test   integer            [not null]
+  ll_blend    "double precision"
+  ll_market   "double precision"
+  ll_fv       "double precision"
+  d_market    "double precision"
+  d_market_lo "double precision"
+  d_market_hi "double precision"
+  d_fv        "double precision"
+  d_fv_lo     "double precision"
+  d_fv_hi     "double precision"
+  adopted     boolean            [not null, note: 'adopted rows are served live']
+  reason      text               [not null, note: 'why a fit was rejected']
+  fv_version  varchar(16)        [not null]
+  train_start timestamptz
+  train_end   timestamptz
+  test_start  timestamptz
+  test_end    timestamptz
+  fitted_at   timestamptz        [not null]
+
+  indexes {
+    (horizon, phase, fitted_at) [name: 'updown_blend_cell']
+  }
+
+  checks {
+    `horizon IN ('5m', '15m', '1h', '4h', '1d')` [name: 'updown_blend_horizon_valid']
+    `phase IN ('early', 'mid', 'late', 'all')` [name: 'updown_blend_phase_valid']
+  }
+
+  Note: 'Django model updown.UpdownBlend. One nightly fit of the market + fair value blend per horizon x phase, with TEST scores and the adoption decision; the newest adopted row per cell is served live.'
+}
+
+Table updown_efficiency {
+  id                  bigint             [pk, increment]
+  day                 date               [not null]
+  asset               varchar(16)        [not null]
+  horizon             varchar(8)         [not null, note: 'the priced horizons: 5m | 15m | 4h']
+  windows             integer            [not null]
+  events              integer            [not null, note: 'fair-value jumps (|dFV over 3 s| >= 0.10) with a fresh market price']
+  absorbed_2          "double precision" [note: 'share absorbed by the market 2 s later (also 4, 6, 30)']
+  absorbed_4          "double precision"
+  absorbed_6          "double precision"
+  absorbed_30         "double precision"
+  pickoff_usd         "double precision" [not null]
+  pickoff_pnl_per_usd "double precision"
+  taker_usd           "double precision" [not null]
+  mispriced_share_05  "double precision" [note: 'share of taker notional >= 0.05 better than fair value']
+  mispriced_share_20  "double precision"
+  fv_version          varchar(16)        [not null]
+  computed_at         timestamptz        [not null]
+
+  indexes {
+    (day, asset, horizon) [unique, name: 'updown_efficiency_cell']
+  }
+
+  checks {
+    `horizon IN ('5m', '15m', '1h', '4h', '1d')` [name: 'updown_efficiency_horizon_valid']
+  }
+
+  Note: 'Django model updown.UpdownEfficiency. The efficiency monitor: one row per UTC day x asset x horizon of resolved windows.'
+}
+
+Table reference_kline_1s {
+  symbol text               [not null, note: 'Binance spot symbol; HYPE from the USD-M perpetual']
+  time   timestamptz        [not null, note: 'kline open second: the bar [time, time + 1 s)']
+  open   "double precision" [not null]
+  high   "double precision" [not null]
+  low    "double precision" [not null]
+  close  "double precision" [not null]
+  volume real
+
+  indexes {
+    time [name: 'reference_kline_1s_time_idx', note: 'time DESC; the hypertable default index']
+    (symbol, time) [unique, name: 'reference_kline_1s_symbol_time', note: 'time DESC']
+  }
+
+  Note: 'TimescaleDB hypertable on time, 1-day chunks (updown migration 0003, no Django model). Binance 1 s klines, one row per symbol per second, written by the polyscanner-reference daemon. Compressed after 2 days (segmentby symbol, orderby time DESC; policy every 12 h), dropped after 180 days (retention policy, daily).'
+}
+
+Table reference_kline_1m {
+  symbol  text
+  bucket  timestamptz        [note: 'time_bucket(1 minute, time)']
+  open    "double precision"
+  high    "double precision"
+  low     "double precision"
+  close   "double precision"
+  volume  real
+  seconds bigint             [note: '1 s rows in the minute']
+
+  Note: 'TimescaleDB continuous aggregate (materialized view, real-time) of reference_kline_1s: one row per (symbol, minute). The policy materializes the last day up to 1 min ago, every 5 minutes; compressed after 7 days.'
+}
+
+// ----------------------------------------------------------
+//  Accounts, the cron job ledger and the audit log (Django app ops)
+// ----------------------------------------------------------
+
+Table ops_systemuser {
+  id         bigint       [pk, increment]
+  email      varchar(254) [not null, unique]
+  password   varchar(256) [not null, note: 'Django password hash (PBKDF2)']
+  is_active  boolean      [not null]
+  created_at timestamptz  [not null]
+  last_login timestamptz
+
+  Note: 'Django model ops.SystemUser. A GUI administrator; every API route except health and auth/* needs one\'s session.'
+}
+
+Table ops_jobconfig {
+  name                  varchar(64)  [pk, note: 'job name (ops/jobs.py)']
+  enabled               boolean      [not null]
+  updated_at            timestamptz  [not null]
+  updated_by            varchar(254) [not null, note: 'e-mail of the ops_systemuser who flipped the switch, as recorded then']
+  retired_at            timestamptz  [note: 'when the job left ops/jobs.py; NULL for a job of the code']
+  updated_by_account_id bigint       [note: 'that account (SET NULL when the account is deleted)']
+
+  indexes {
+    updated_by_account_id [name: 'ops_jobconfig_updated_by_account_id_9581eb46']
+  }
+
+  Note: 'Django model ops.JobConfig. The job registry: a row per job of ops/jobs.py (synced after every migrate) and per retired job the ledger still names, with its cron switch.'
+}
+
+Table ops_jobrun {
+  id                      bigint       [pk, increment]
+  name                    varchar(64)  [not null, note: 'the job (FK to its registry row, PROTECT)']
+  status                  varchar(12)  [not null, note: 'requested | running | ok | failed | skipped']
+  trigger                 varchar(12)  [not null, note: 'cron | manual']
+  args                    jsonb        [not null, note: 'extra command-line arguments of a manual run']
+  requested_by            varchar(254) [not null, note: 'email of the requesting ops_systemuser (manual runs)']
+  requested_at            timestamptz  [not null]
+  started_at              timestamptz
+  finished_at             timestamptz
+  output_tail             text         [not null]
+  requested_by_account_id bigint       [note: 'the account that queued a manual run']
+
+  indexes {
+    status [name: 'ops_jobrun_status_b2fe1e36']
+    (name, requested_at) [name: 'jobrun_name_recent_idx', note: 'requested_at DESC; serves the job FK']
+    requested_by_account_id [name: 'ops_jobrun_requested_by_account_id_29bb0541']
+  }
+
+  checks {
+    `status IN ('requested', 'running', 'ok', 'failed', 'skipped')` [name: 'jobrun_status_valid']
+    `trigger IN ('cron', 'manual')` [name: 'jobrun_trigger_valid']
+  }
+
+  Note: 'Django model ops.JobRun. One execution of a job, cron-triggered or requested from the GUI: requested -> running -> ok | failed (or skipped).'
+}
+
+Table ops_auditlog {
+  id              bigint       [pk, increment]
+  at              timestamptz  [not null]
+  user            varchar(254) [not null, note: 'e-mail of the acting ops_systemuser; for login_failed the address that was typed']
+  action          varchar(64)  [not null, note: 'control action name, login, logout or login_failed']
+  params          jsonb        [not null]
+  ok              boolean      [not null]
+  detail          text         [not null]
+  user_account_id bigint       [note: 'the acting account; NULL for a failed login']
+
+  indexes {
+    at [name: 'ops_auditlog_at_c1501a5d']
+    user_account_id [name: 'ops_auditlog_user_account_id_44086633']
+  }
+
+  Note: 'Django model ops.AuditLog. Every control action, login and failed login: who, what, when, whether it worked.'
+}
+
+// ----------------------------------------------------------
+//  Django framework tables
+// ----------------------------------------------------------
+
+Table django_session {
+  session_key  varchar(40) [pk]
+  session_data text        [not null, note: 'holds the logged-in ops_systemuser email']
+  expire_date  timestamptz [not null]
+
+  indexes {
+    expire_date [name: 'django_session_expire_date_a5c62663']
+  }
+
+  Note: 'django.contrib.sessions: server-side sessions of the GUI login (cookie polyscanner_session).'
+}
+
+Table django_migrations {
+  id      bigint       [pk, increment]
+  app     varchar(255) [not null]
+  name    varchar(255) [not null]
+  applied timestamptz  [not null]
+
+  Note: 'Django\'s ledger of applied migrations.'
+}
+
+// ----------------------------------------------------------
+//  Relationships
+// ----------------------------------------------------------
+
+// Real FOREIGN KEY constraints
+Ref: polyscanner_event.id ?<? polyscanner_market.event_id
+Ref: polyscanner_market.id <? polyscanner_markettoken.market_id
+Ref: polyscanner_market.id <? polyscanner_tokenalias.market_id
+Ref: polyscanner_market.id -? polyscanner_marketresolution.market_id
+Ref: analytics_researchstudy.study <? analytics_researchresult.study_id
+Ref: polyscanner_wallet.id <? analytics_walletmarket.wallet_id
+Ref: polyscanner_market.id <? analytics_walletmarket.market_id
+Ref: polyscanner_market.id -? analytics_marketstats.market_id
+Ref: polyscanner_market.id -? analytics_marketsignal.market_id
+Ref: polyscanner_wallet.id <? analytics_walletinformed.wallet_id
+Ref: polyscanner_market.id <? analytics_walletmarkout.market_id
+Ref: polyscanner_wallet.id <? analytics_walletmarkout.wallet_id
+Ref: polyscanner_market.condition_id -? updown_window.condition_id
+Ref: updown_account.sender ?<? updown_window.creator
+Ref: updown_window.condition_id <? updown_checkpoint.condition_id
+Ref: ops_jobconfig.name <? ops_jobrun.name
+Ref: ops_systemuser.id ?<? ops_jobrun.requested_by_account_id
+Ref: ops_systemuser.id ?<? ops_jobconfig.updated_by_account_id
+Ref: ops_systemuser.id ?<? ops_auditlog.user_account_id
+Ref: ops_systemuser.id ?<? polyscanner_systemstate.updated_by_account_id
+
+// Logical joins: no constraint in the database
+Ref: polyscanner_market.condition_id ?<? trades.condition_id
+Ref: polyscanner_markettoken.token_id ?<? trades.token_id
+Ref: polyscanner_wallet.id <? trades.wallet_id
+Ref: polyscanner_wallet.id ?<? trades.counterparty_id
+Ref: polyscanner_wallet.id -? analytics_walletstats.wallet_id
+Ref: polyscanner_market.condition_id ?<? market_candles_1h.condition_id
+
+// ----------------------------------------------------------
+//  Groups
+// ----------------------------------------------------------
+
+TableGroup catalog [note: 'Polymarket catalog: events, markets, ERC-1155 tokens, resolutions (Django app polyscanner)'] {
+  polyscanner_event
+  polyscanner_market
+  polyscanner_markettoken
+  polyscanner_marketresolution
+  polyscanner_wallet
+}
+
+TableGroup trades_timescaledb [note: 'The fills hypertable and its hourly candles (TimescaleDB, raw-SQL DDL)'] {
+  trades
+  market_candles_1h
+}
+
+TableGroup ingestion [note: 'Chain ingestion ledgers, checks and switches (Django app polyscanner)'] {
+  polyscanner_scansegment
+  polyscanner_ingestioncheck
+  polyscanner_systemstate
+}
+
+TableGroup analytics_wallets_markets [note: 'Derived per-wallet / per-market aggregates (Django app analytics)'] {
+  analytics_walletmarket
+  analytics_walletstats
+  analytics_marketstats
+  analytics_marketsignal
+  analytics_walletmarkout
+  analytics_walletinformed
+  analytics_markoutchunk
+  analytics_analyticsstate
+}
+
+TableGroup analytics_research [note: 'Research results and fitted parameters (Django app analytics)'] {
+  analytics_researchstudy
+  analytics_researchresult
+  analytics_calibrationfit
+  analytics_feerate
+}
+
+TableGroup crypto_updown [note: 'Crypto up/down windows, fair-value fits and Binance reference prices (Django app updown + raw SQL)'] {
+  updown_account
+  updown_window
+  updown_checkpoint
+  updown_blend
+  updown_efficiency
+  reference_kline_1s
+  reference_kline_1m
+}
+
+TableGroup ops [note: 'Accounts, the cron job ledger and the audit log (Django app ops)'] {
+  ops_systemuser
+  ops_jobconfig
+  ops_jobrun
+  ops_auditlog
+}
+
+TableGroup django [note: 'Django framework tables'] {
+  django_session
+  django_migrations
+}

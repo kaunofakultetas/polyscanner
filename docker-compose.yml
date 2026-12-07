@@ -1,0 +1,311 @@
+services:
+
+  # ------------------------------------------------------------
+  #              Incoming/outgoing traffic endpoints
+  # ------------------------------------------------------------
+  polyscanner-endpoint:
+    container_name: polyscanner-endpoint
+    image: caddy:2.11-alpine
+    user: 1000:1000
+    read_only: true
+    environment:
+      DBGATE_AUTH_HEADER: ${DBGATE_AUTH_HEADER}
+    volumes:
+      - ./endpoint/Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - 80:80
+    networks:
+      - isolated
+      - external
+    restart: unless-stopped
+
+
+  polyscanner-exit:
+    container_name: polyscanner-exit
+    image: vuknf/caddy-l4:2.11
+    user: 1000:1000
+    read_only: true
+    volumes:
+      - ./exit/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      external: {}
+      isolated:
+        ipv4_address: 172.18.1.30
+    restart: unless-stopped
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+
+
+
+
+
+
+
+
+  # ------------------------------------------------------------
+  #                   Polyscanner System services
+  # ------------------------------------------------------------
+  polyscanner-vite:
+    container_name: polyscanner-vite
+
+    # Self-built
+    image: polyscanner-vite
+    build:
+      context: ./vite
+      # dockerfile: Dockerfile                                                         # Prod
+      dockerfile: Dockerfile.dev                                                     # Dev
+
+    user: 1000:1000
+    read_only: true
+    tmpfs:                                                                           # Dev
+      - /tmp:uid=1000,gid=1000                                                       # Dev
+      - /home/node/.npm:uid=1000,gid=1000                                            # Dev
+    volumes:                                                                         # Dev
+      - ./vite/app:/app                                                              # Dev
+    networks:
+      - isolated
+      - external                                                                     # Dev
+    restart: unless-stopped
+
+
+  polyscanner-django:
+    container_name: polyscanner-django
+
+    # Self-built
+    image: polyscanner-django
+    build: ./django
+
+    user: 1000:1000
+    read_only: true
+    environment:
+      - DJANGO_DEBUG=True                                                            # Dev
+      - BASE_URL=https://polyscanner.knf-hosting.lt
+      - DJANGO_SECRET_KEY=${DJANGO_SECRET_KEY}
+      - POLYSCANNER_ADMIN_EMAIL=${POLYSCANNER_ADMIN_EMAIL}
+      - POLYSCANNER_ADMIN_PASSWORD=${POLYSCANNER_ADMIN_PASSWORD}
+      - DATABASE_URL=postgres://polyscanner:polyscanner@polyscanner-postgres:5432/polyscanner
+      - POLYGON_RPC_URLS=${POLYGON_RPC_URLS:-https://polygon.drpc.org}
+      - SCANNER_CHUNK_SIZE=${SCANNER_CHUNK_SIZE:-100}
+      - DISCOVERY_ENABLED=${DISCOVERY_ENABLED:-False}
+    tmpfs:
+      - /tmp:uid=1000,gid=1000
+      - /.gunicorn:uid=1000,gid=1000
+      - /staticfiles:uid=1000,gid=1000
+    volumes:
+      # Timezone
+      - /etc/localtime:/etc/localtime:ro
+
+      # Downloaded Polymarket datasets (parquet), read-only
+      - ./_DOWNLOAD:/download:ro
+
+      # Research studies (findings + result tables for the GUI), read-only
+      - ./research:/research:ro
+
+      # Nightly backup_config dumps (the state nothing else can rebuild)
+      - ./_DATA/backups:/backups
+
+      # Source code
+      - ./django:/app                                                                # Dev
+    extra_hosts:
+      - "polygon.drpc.org:172.18.1.30"
+      - "polygon-mainnet.g.alchemy.com:172.18.1.30"
+      - "data-api.binance.vision:172.18.1.30"
+      - "data-stream.binance.vision:172.18.1.30"
+      - "fstream.binance.com:172.18.1.30"
+    networks:
+      - isolated
+      - external                                                                     # Dev
+    restart: unless-stopped
+
+
+  polyscanner-postgres:
+    container_name: polyscanner-postgres
+    image: timescale/timescaledb:2.30.0-pg18
+    user: 1000:1000
+    read_only: true
+    shm_size: 2g
+    environment:
+      POSTGRES_DB: polyscanner
+      POSTGRES_USER: polyscanner
+      POSTGRES_PASSWORD: polyscanner
+      PGDATA: /var/lib/postgresql/data
+    # WAL: most of it is full-page images (the first change of a page after each checkpoint) —
+    # lz4 compresses them, and checkpoints 15 min apart (was 5) write fewer
+    command: >
+      postgres
+      -c shared_preload_libraries=timescaledb
+      -c shared_buffers=8GB
+      -c work_mem=64MB
+      -c effective_cache_size=32GB
+      -c maintenance_work_mem=2GB
+      -c random_page_cost=1.1
+      -c checkpoint_completion_target=0.9
+      -c checkpoint_timeout=15min
+      -c max_wal_size=16GB
+      -c wal_compression=lz4
+      -c wal_buffers=64MB
+    tmpfs:
+      - /var/run/postgresql:uid=1000,gid=1000
+      - /tmp:uid=1000,gid=1000
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./_DATA/postgres:/var/lib/postgresql/data
+    networks:
+      - isolated
+    restart: unless-stopped
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+  # ------------------------------------------------------------
+  #                   Polyscanner System services
+  # ------------------------------------------------------------
+  # The daemons run inside polyscanner-django, like cron's 
+  # jobs: each container below only holds the docker exec. 
+  # stdin_open with exec -i keeps a stream open that ends when 
+  # the container stops, and run_service then stops the command 
+  # (a bare docker exec would leave it running in django).
+  # ============================================================
+
+  # Chain backfill — ledger-IO-bound (1000-block steps, SCANNER_BACKFILL_STEP): ~35 blocks/s in all
+  polyscanner-backfill:
+    container_name: polyscanner-backfill
+    image: docker:29-cli
+    user: root
+    read_only: true
+    command: ["docker", "exec", "-i", "polyscanner-django", "python3", "manage.py", "run_service", "backfill", "--stream", "fills", "--workers", "5"]
+    stdin_open: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    network_mode: none
+    restart: unless-stopped
+
+
+  # Live tail
+  polyscanner-live:
+    container_name: polyscanner-live
+    image: docker:29-cli
+    user: root
+    read_only: true
+    command: ["docker", "exec", "-i", "polyscanner-django", "python3", "manage.py", "run_service", "ingest_live", "--loop"]
+    stdin_open: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    network_mode: none
+    restart: unless-stopped
+
+
+  # Reference prices
+  polyscanner-reference:
+    container_name: polyscanner-reference
+    image: docker:29-cli
+    user: root
+    read_only: true
+    command: ["docker", "exec", "-i", "polyscanner-django", "python3", "manage.py", "run_service", "ingest_reference", "--loop"]
+    stdin_open: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    network_mode: none
+    restart: unless-stopped
+
+
+  # Discovery backfill
+  polyscanner-backfill-discovery:
+    container_name: polyscanner-backfill-discovery
+    image: docker:29-cli
+    user: root
+    read_only: true
+    command: ["docker", "exec", "-i", "polyscanner-django", "python3", "manage.py", "run_service", "backfill", "--stream", "discovery", "--workers", "3"]
+    stdin_open: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    network_mode: none
+    restart: unless-stopped
+
+
+  # Cron tasks
+  polyscanner-cron:
+    container_name: polyscanner-cron
+    image: polyscanner-cron
+    build: ./cron
+    user: root
+    read_only: true
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    network_mode: none
+    restart: unless-stopped
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+  # ------------------------------------------------------------
+  #               Additional administration services 
+  # ------------------------------------------------------------
+  polyscanner-dbgate:
+    container_name: polyscanner-dbgate
+    image: dbgate/dbgate:7.3.2
+    user: root
+    read_only: true
+    environment:
+      WEB_ROOT: /dbgate
+
+      BASIC_AUTH: 1
+      LOGIN: dbgate
+      PASSWORD: ${DBGATE_PASSWORD}
+
+      CONNECTIONS: con1
+      LABEL_con1: Polyscanner
+      ENGINE_con1: postgres@dbgate-plugin-postgres
+      SERVER_con1: polyscanner-postgres
+      PORT_con1: 5432
+      USER_con1: polyscanner
+      PASSWORD_con1: polyscanner
+      DATABASE_con1: polyscanner
+    tmpfs:
+      - /root/.dbgate
+      - /tmp
+    networks:
+      - isolated
+    restart: unless-stopped
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+
+
+
+
+
+
+
+networks:
+  external:
+    external: true
+  isolated:
+    name: polyscanner-isolated
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.18.1.0/24
+          gateway: 172.18.1.1
+

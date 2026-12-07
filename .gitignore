@@ -1,0 +1,15 @@
+/_DATA
+/_EXAMPLES
+/_OLD
+.env
+
+
+
+#### Other common ignored files ###
+__pycache__/
+*.py[cod]
+*$py.class
+
+research/**/cache/
+research/**/.tmp/
+research/**/results/
