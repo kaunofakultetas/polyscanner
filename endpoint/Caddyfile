@@ -1,0 +1,88 @@
+:80 {
+    encode gzip zstd
+
+    route {
+
+        # ------------------------------------------------------------
+        #                         Security headers
+        # ------------------------------------------------------------
+        # SECURITY: Block other applications from accessing the application at the Caddy level
+        @foreign expression `{http.request.header.Origin} != "" && !{http.request.header.Origin}.endsWith("://" + {http.request.hostport})`
+        respond @foreign 403
+
+        # # SECURITY: Restricts the scripts in the browser from communicating with external sources
+        # header Content-Security-Policy "
+        #     default-src         'self';
+        #     script-src          'self' 'unsafe-inline' 'unsafe-eval';
+        #     style-src           'self' 'unsafe-inline';
+        #     img-src             'self' data:;
+        #     font-src            'self' data:;
+        #     connect-src         'self';
+        #     frame-ancestors     'self';
+        #     frame-src           'self';
+        #     child-src           'self';
+        #     form-action         'self';
+        #     base-uri            'self';
+        #     worker-src          'self';
+        #     upgrade-insecure-requests;
+        # "
+
+        # # SECURITY: Force HTTPS for this domain
+        # header Strict-Transport-Security "max-age=31536000"
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+
+
+
+
+
+
+
+
+        # ------------------------------------------------------------
+        #                        Backend services
+        # ------------------------------------------------------------
+        # DBGate
+        redir /dbgate /dbgate/
+        handle /dbgate/* {
+            reverse_proxy polyscanner-dbgate:3000 {
+                header_up Authorization "Basic {env.DBGATE_AUTH_HEADER}"
+            }
+        }
+
+        # Django endpoint
+        handle /django/* {
+            reverse_proxy polyscanner-django:8000 {
+                header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+            }
+        }
+
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+
+
+
+
+
+
+
+        # ------------------------------------------------------------
+        #                   Frontend GUI services
+        # ------------------------------------------------------------
+
+        # Vite Frontend
+        handle /* {
+            reverse_proxy polyscanner-vite:80
+        }
+
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+        # ------------------------------------------------------------
+
+
+
+    }
+}
+

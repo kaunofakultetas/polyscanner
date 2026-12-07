@@ -1,0 +1,53 @@
+{
+	layer4 {
+		:443 {
+
+
+            # ------------------------------------------------------------
+            #                    Polygon JSON-RPC's
+            # ------------------------------------------------------------
+			#
+			# - drpc (free tier, the default)
+			# - Alchemy (when its key is configured)
+			# ------------------------------------------------------------
+			@exit_drpc tls sni polygon.drpc.org
+			route @exit_drpc {
+				proxy polygon.drpc.org:443
+			}
+
+			@exit_alchemy tls sni polygon-mainnet.g.alchemy.com
+			route @exit_alchemy {
+				proxy polygon-mainnet.g.alchemy.com:443
+			}
+
+
+
+
+            # ------------------------------------------------------------
+            #                    Binance market data
+            # ------------------------------------------------------------
+			#
+			# Binance market data — spot 1 s klines (websocket; the
+			# market-data-only host), the USD-M HYPEUSDT perpetual
+			# (websocket) and spot REST klines for gap repair and
+			# account learning (polyscanner-reference, polyscanner-django)
+			# ------------------------------------------------------------
+			@exit_binance_ws tls sni data-stream.binance.vision
+			route @exit_binance_ws {
+				proxy data-stream.binance.vision:443
+			}
+			@exit_binance_fstream tls sni fstream.binance.com
+			route @exit_binance_fstream {
+				proxy fstream.binance.com:443
+			}
+			@exit_binance_rest tls sni data-api.binance.vision
+			route @exit_binance_rest {
+				proxy data-api.binance.vision:443
+			}
+
+
+
+
+		}
+	}
+}
